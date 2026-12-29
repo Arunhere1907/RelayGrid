@@ -101,9 +101,43 @@ def test_database_unique_key_rolls_back_duplicate_transaction(database):
         assert db.scalar(select(func.count()).select_from(Event)) == 0
 
 
-def test_pagination_limits(database):
-    with database() as db, pytest.raises(HTTPException):
-        receiver.list_events(limit=0, offset=0, status=None, event_type=None, db=db, _=None)
+@pytest.mark.parametrize("query", ["limit=0", "limit=201", "offset=-1", "status=not_a_status", f"event_type={'a' * 256}"])
+def test_list_events_validates_query_parameters(client, query):
+    response = client.get(f"/v1/events?{query}", headers={"X-Request-ID": "bad-query"})
+    assert response.status_code == 422
+    assert response.headers["X-Request-ID"] == "bad-query"
+
+
+@pytest.mark.parametrize("raw_number", ["NaN", "Infinity", "-Infinity"])
+def test_event_rejects_non_rfc8259_json_numbers(client, raw_number):
+    body = f'{{"event_type":"metric.recorded","payload":{{"x":{raw_number}}}}}'
+    response = client.post(
+        "/v1/events",
+        headers={"Content-Type": "application/json", "X-Request-ID": "bad-json"},
+        content=body,
+    )
+    assert response.status_code == 422
+    assert response.headers["X-Request-ID"] == "bad-json"
+    assert client.get("/v1/events").json()["total"] == 0
+
+
+def test_replay_handles_database_failure_with_500_and_request_id(client, monkeypatch, caplog):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    created = client.post("/v1/events", json={"event_type": "order.created", "payload": {"secret": "s3cr3t"}})
+    assert created.status_code == 202
+    event_id = created.json()["id"]
+
+    def fail_save(*_args, **_kwargs):
+        raise SQLAlchemyError("db write failed")
+
+    monkeypatch.setattr(receiver, "save_event", fail_save)
+    response = client.post(f"/v1/events/{event_id}/replay", headers={"X-Request-ID": "replay-err"})
+    assert response.status_code == 500
+    assert response.headers["X-Request-ID"] == "replay-err"
+    assert "s3cr3t" not in response.text
+    assert "s3cr3t" not in caplog.text
+    assert "event_persist_failed" in caplog.text
 
 
 def test_event_rejects_extra_fields_and_returns_request_id(client):

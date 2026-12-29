@@ -5,14 +5,17 @@ import os
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic_core import PydanticCustomError
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -156,6 +159,30 @@ app.add_middleware(
 )
 
 
+EventStatus = Literal["pending", "processing", "retry_scheduled", "delivered", "failed"]
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    errors = exc.errors()
+    for error in errors:
+        if error.get("type") == "payload_too_large":
+            return JSONResponse(
+                status_code=413,
+                content={"detail": "Event payload exceeds configured size limit"},
+            )
+    sanitized = []
+    for error in errors:
+        item = {key: value for key, value in error.items() if key != "input"}
+        if error.get("type") != "invalid_json_number":
+            item["input"] = error.get("input")
+        sanitized.append(item)
+    return JSONResponse(
+        status_code=422,
+        content={"detail": sanitized},
+    )
+
+
 class EventCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -165,9 +192,23 @@ class EventCreate(BaseModel):
     @field_validator("payload")
     @classmethod
     def enforce_payload_size(cls, payload: dict[str, Any]) -> dict[str, Any]:
-        size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        if size > MAX_EVENT_PAYLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="Event payload exceeds configured size limit")
+        try:
+            encoded = json.dumps(
+                payload,
+                allow_nan=False,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        except ValueError as exc:
+            raise PydanticCustomError(
+                "invalid_json_number",
+                "Payload must contain only RFC 8259 JSON values (NaN and Infinity are not allowed)",
+            ) from exc
+        if len(encoded) > MAX_EVENT_PAYLOAD_BYTES:
+            raise PydanticCustomError(
+                "payload_too_large",
+                "Event payload exceeds configured size limit",
+            )
         return payload
 
 
@@ -245,7 +286,19 @@ def health_check(db: Session = Depends(get_db)):
 def readiness_check(db: Session = Depends(get_db)):
     try:
         with suppress_instrumentation():
-            db.execute(text("SELECT processing_started_at, traceparent FROM events LIMIT 1"))
+            db.execute(
+                text(
+                    "SELECT id, event_type, payload, status, attempts, next_attempt_at, "
+                    "last_error, created_at, delivered_at, idempotency_key, request_id, "
+                    "processing_started_at, traceparent FROM events LIMIT 1"
+                )
+            )
+            db.execute(
+                text(
+                    "SELECT id, event_id, attempt_number, status, started_at, completed_at, "
+                    "response_status, error, duration_ms, next_retry_at FROM delivery_attempts LIMIT 1"
+                )
+            )
     except SQLAlchemyError:
         raise HTTPException(status_code=503, detail="Database schema unavailable") from None
     return {"status": "ready"}
@@ -333,13 +386,11 @@ def create_event(
 def list_events(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    status: str | None = None,
-    event_type: str | None = None,
+    status: EventStatus | None = Query(default=None),
+    event_type: str | None = Query(default=None, min_length=1, max_length=255),
     db: Session = Depends(get_db),
     _: None = Depends(require_api_key),
 ):
-    if not 1 <= limit <= 200 or offset < 0:
-        raise HTTPException(status_code=422, detail="Invalid pagination parameters")
     query = select(Event)
     count_query = select(func.count()).select_from(Event)
     if status:
@@ -429,7 +480,12 @@ def replay_event(
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id
     replay = Event(event_type=original.event_type, payload=original.payload, request_id=request_id)
-    save_event(db, replay, replay_of=original)
+    try:
+        save_event(db, replay, replay_of=original)
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("event_persist_failed", extra={"fields": {"request_id": request_id}})
+        raise HTTPException(status_code=500, detail="Failed to persist event") from None
     if metrics_enabled():
         EVENTS_REPLAYED_TOTAL.labels(outcome="accepted").inc()
     return EventResponse(
