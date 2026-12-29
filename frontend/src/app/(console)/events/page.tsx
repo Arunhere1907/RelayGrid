@@ -1,3 +1,5 @@
-import { EventsPage } from "@/components/dashboard-pages";
+import { EventsView } from "@/components/features/events-view";
 
-export default function Page() { return <EventsPage />; }
+export default function EventsPage() {
+  return <EventsView />;
+}

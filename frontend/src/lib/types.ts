@@ -1,52 +1,12 @@
 export type EventStatus = "delivered" | "pending" | "processing" | "retry_scheduled" | "failed";
-export type DeliveryStatus = EventStatus;
-export type DataMode = "backend" | "prototype";
-
-export interface RelayEvent {
-  id: string;
-  eventType: string;
-  status: EventStatus;
-  attempts: number;
-  createdAt: string;
-  deliveredAt?: string;
-  source: string;
-  destination: string;
-  payload: Record<string, unknown>;
-  lastError?: string;
-}
-
-export interface Destination {
-  id: string;
-  name: string;
-  url: string;
-  events: string[];
-  enabled: boolean;
-  health: "healthy" | "degraded" | "unverified";
-  lastDelivery: string;
-}
-
-export interface ActivityPoint {
-  label: string;
-  received: number;
-  delivered: number;
-}
-
-export interface MetricValue {
-  label: string;
-  value: string;
-  detail: string;
-  direction?: "up" | "down" | "neutral";
-}
+export type AttemptStatus = "processing" | "delivered" | "retry_scheduled" | "failed" | "interrupted";
+export type TimeRange = "24h" | "7d" | "30d";
+export type EventSort = "newest" | "oldest" | "attempts_desc";
+export type ThemeMode = "dark" | "light";
 
 export interface EventCreateInput {
   event_type: string;
   payload: Record<string, unknown>;
-}
-
-export interface EventCreateResponse {
-  id: string;
-  event_type: string;
-  status: string;
 }
 
 export interface ApiEvent {
@@ -72,7 +32,7 @@ export interface EventPageResponse {
 export interface ApiAttempt {
   id: string;
   attempt_number: number;
-  status: string;
+  status: AttemptStatus;
   started_at: string;
   completed_at?: string | null;
   response_status?: number | null;
@@ -81,7 +41,92 @@ export interface ApiAttempt {
   next_retry_at?: string | null;
 }
 
+export interface ConsoleAttemptItem extends ApiAttempt {
+  event_id: string;
+  event_type: string;
+  event_status: EventStatus;
+  request_id?: string | null;
+}
+
+export interface ConsoleAttemptPageResponse {
+  items: ConsoleAttemptItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AnalyticsSummary {
+  range: TimeRange;
+  window_start: string;
+  window_end: string;
+  totals: {
+    received: number;
+    delivered: number;
+    pending: number;
+    processing: number;
+    retry_scheduled: number;
+    failed: number;
+  };
+  attempt_counts: {
+    delivered: number;
+    retry_scheduled: number;
+    failed: number;
+    interrupted: number;
+    processing: number;
+  };
+  delivery_rate: number | null;
+  retry_rate: number | null;
+  avg_latency_ms: number | null;
+  p95_latency_ms: number | null;
+  series: Array<{
+    label: string;
+    received: number;
+    delivered: number;
+    failed: number;
+  }>;
+  latency_distribution: Array<{
+    label: string;
+    count: number;
+    percentage: number;
+  }>;
+  top_event_types: Array<{
+    event_type: string;
+    count: number;
+    delivered: number;
+    failed: number;
+    share: number;
+  }>;
+  recent_failures: Array<{
+    id: string;
+    event_type: string;
+    attempts: number;
+    last_error: string | null;
+    created_at: string;
+  }>;
+}
+
+export interface SystemInfo {
+  version: string;
+  auth_enabled: boolean;
+  delivery_target_origin: string;
+  max_delivery_attempts: number;
+  delivery_timeout_seconds: number;
+  processing_lease_seconds: number;
+  worker_concurrency: number;
+  worker_batch_size: number;
+  retry_backoff_base_seconds: number;
+  retry_backoff_max_seconds: number;
+  max_event_payload_bytes: number;
+  metrics_enabled: boolean;
+  tracing_enabled: boolean;
+  test_webhook_enabled: boolean;
+}
+
 export interface HealthResponse {
   status: string;
   database: string;
+}
+
+export interface ReadyResponse {
+  status: string;
 }

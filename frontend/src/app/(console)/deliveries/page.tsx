@@ -1,3 +1,5 @@
-import { DeliveriesPage } from "@/components/dashboard-pages";
+import { DeliveriesView } from "@/components/features/deliveries-view";
 
-export default function Page() { return <DeliveriesPage />; }
+export default function DeliveriesPage() {
+  return <DeliveriesView />;
+}

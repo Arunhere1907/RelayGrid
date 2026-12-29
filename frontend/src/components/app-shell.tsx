@@ -1,45 +1,244 @@
 "use client";
 
+import { useState, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { Activity, ArrowUpRight, Bell, ChartNoAxesCombined, ChevronDown, CircleHelp, Command, LayoutDashboard, Menu, Radio, Settings2, Webhook, X, Zap } from "lucide-react";
-import type { ReactNode } from "react";
+import {
+  Activity,
+  ArrowUpRight,
+  BarChart3,
+  LayoutDashboard,
+  Menu,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plus,
+  Radio,
+  Search,
+  Settings2,
+  Sun,
+  Webhook,
+  X,
+} from "lucide-react";
+import { useApp } from "@/components/providers/app-provider";
+import { CommandPalette } from "@/components/ui/command-palette";
+import { ToastViewport } from "@/components/ui/toast-viewport";
+import { SendEventModal } from "@/components/events/send-event-modal";
 
-const navigation = [
-  { group: "WORKSPACE", items: [
-    { href: "/", label: "Overview", icon: LayoutDashboard },
-    { href: "/events", label: "Events", icon: Radio, count: "24" },
-    { href: "/deliveries", label: "Deliveries", icon: Activity },
-    { href: "/destinations", label: "Destinations", icon: Webhook },
-    { href: "/analytics", label: "Analytics", icon: ChartNoAxesCombined },
-  ] },
-  { group: "PREFERENCES", items: [{ href: "/settings", label: "Settings", icon: Settings2 }] },
+const NAV_GROUPS = [
+  {
+    label: "PLATFORM",
+    items: [
+      { href: "/", label: "Overview", icon: LayoutDashboard },
+      { href: "/events", label: "Events", icon: Radio },
+      { href: "/deliveries", label: "Deliveries", icon: Activity },
+      { href: "/destinations", label: "Destinations", icon: Webhook },
+      { href: "/analytics", label: "Analytics", icon: BarChart3 },
+    ],
+  },
+  {
+    label: "SYSTEM",
+    items: [{ href: "/settings", label: "Settings", icon: Settings2 }],
+  },
 ];
 
-const labels: Record<string, string> = { "/": "Overview", "/events": "Events", "/deliveries": "Deliveries", "/destinations": "Destinations", "/analytics": "Analytics", "/settings": "Settings" };
+const PAGE_LABELS: Record<string, string> = {
+  "/": "Overview",
+  "/events": "Events",
+  "/deliveries": "Deliveries",
+  "/destinations": "Destinations",
+  "/analytics": "Analytics",
+  "/settings": "Settings",
+};
 
 export default function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
-  const router = useRouter();
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [notice, setNotice] = useState("");
-  const pageLabel = labels[pathname] ?? "Overview";
-  return <div className="dashboard-shell">
-    <button className="mobile-menu-button" aria-label={mobileOpen ? "Close navigation" : "Open navigation"} onClick={() => setMobileOpen(!mobileOpen)}>{mobileOpen ? <X size={20} /> : <Menu size={20} />}</button>
-    {mobileOpen && <button className="sidebar-scrim" aria-label="Close navigation" onClick={() => setMobileOpen(false)} />}
-    <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}>
-      <Link href="/" className="brand" onClick={() => setMobileOpen(false)}><span className="brand-mark"><Webhook size={19} /></span><span className="brand-name">relaygrid</span><span className="brand-version">DEV</span></Link>
-      <button className="workspace-switcher" onClick={() => setNotice("Workspace switching will be available with multi-tenant accounts.")}><span className="workspace-avatar">A</span><span className="workspace-copy"><strong>Acme workspace</strong><small>Developer plan</small></span><ChevronDown size={15} /></button>
-      <nav className="sidebar-navigation" aria-label="Main navigation">{navigation.map((section) => <div className="nav-group" key={section.group}><div className="nav-heading">{section.group}</div>{section.items.map(({ href, label, icon: Icon, count }) => <Link key={href} href={href} onClick={() => setMobileOpen(false)} className={`nav-item ${pathname === href ? "active" : ""}`} aria-current={pathname === href ? "page" : undefined}><Icon size={17} strokeWidth={1.8} /><span>{label}</span>{count && <span className="nav-count">{count}</span>}</Link>)}</div>)}</nav>
-      <div className="sidebar-bottom"><div className="usage-card"><div className="usage-heading"><span>Monthly event volume</span><span>68%</span></div><div className="usage-track"><span /></div><small>6,820 of 10,000 events</small><div className="usage-footnote">Prototype estimate</div></div>
-        <button className="nav-item sidebar-help" onClick={() => setNotice("Documentation links will be connected in a future release.")}><CircleHelp size={16} /><span>Documentation</span><ArrowUpRight size={13} className="nav-external" /></button>
-        <div className="sidebar-user"><span className="user-avatar">V</span><span className="user-copy"><strong>Vera Chen</strong><small>vera@acme.dev</small></span><button className="icon-button user-menu" aria-label="Account menu" onClick={() => setNotice("Account controls are part of the prototype.")}><span>···</span></button></div>
+  const {
+    theme,
+    toggleTheme,
+    sidebarCollapsed,
+    toggleSidebarCollapsed,
+    setCommandOpen,
+    setSendEventOpen,
+    apiStatus,
+    apiBaseUrl,
+  } = useApp();
+
+  const currentLabel = PAGE_LABELS[pathname] ?? "Overview";
+
+  return (
+    <div className="app-shell">
+      {mobileOpen && (
+        <button
+          type="button"
+          className="mobile-scrim"
+          aria-label="Close navigation menu"
+          onClick={() => setMobileOpen(false)}
+        />
+      )}
+
+      <aside className={`sidebar ${sidebarCollapsed ? "is-collapsed" : ""} ${mobileOpen ? "is-open" : ""}`}>
+        <div className="brand-row">
+          <Link href="/" className="brand-link" onClick={() => setMobileOpen(false)}>
+            <span className="brand-mark">
+              <Webhook size={16} />
+            </span>
+            {!sidebarCollapsed && (
+              <>
+                <span className="brand-text">RelayGrid</span>
+                <span className="brand-tag">v0.2</span>
+              </>
+            )}
+          </Link>
+          <button
+            type="button"
+            className="collapse-btn"
+            aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            onClick={toggleSidebarCollapsed}
+          >
+            {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+          </button>
+        </div>
+
+        <nav aria-label="Main navigation" style={{ width: "100%" }}>
+          {NAV_GROUPS.map((group) => (
+            <div className="nav-section" key={group.label}>
+              {!sidebarCollapsed && <div className="nav-section-label">{group.label}</div>}
+              {group.items.map(({ href, label, icon: Icon }) => {
+                const active = href === "/" ? pathname === "/" : pathname.startsWith(href);
+                return (
+                  <Link
+                    key={href}
+                    href={href}
+                    onClick={() => setMobileOpen(false)}
+                    className={`nav-link ${active ? "is-active" : ""}`}
+                    aria-current={active ? "page" : undefined}
+                    title={sidebarCollapsed ? label : undefined}
+                  >
+                    <Icon size={16} strokeWidth={1.85} />
+                    {!sidebarCollapsed && <span>{label}</span>}
+                  </Link>
+                );
+              })}
+            </div>
+          ))}
+        </nav>
+
+        <div className="sidebar-footer">
+          {!sidebarCollapsed && (
+            <div className="live-card">
+              <div className="live-card-head">
+                <span
+                  className={`status-dot ${
+                    apiStatus === "healthy" ? "ok" : apiStatus === "offline" ? "err" : "warn pulse"
+                  }`}
+                />
+                <span>
+                  {apiStatus === "healthy"
+                    ? "API Connected"
+                    : apiStatus === "offline"
+                      ? "API Unreachable"
+                      : "Checking API…"}
+                </span>
+              </div>
+              <p className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {apiBaseUrl}
+              </p>
+            </div>
+          )}
+          <a
+            href="https://github.com/Raizeo/RelayGrid#readme"
+            target="_blank"
+            rel="noreferrer"
+            className="nav-link"
+            title={sidebarCollapsed ? "Documentation" : undefined}
+          >
+            <ArrowUpRight size={15} />
+            {!sidebarCollapsed && <span>Documentation</span>}
+          </a>
+        </div>
+      </aside>
+
+      <div className={`main-area ${sidebarCollapsed ? "is-collapsed" : ""}`}>
+        <header className="topbar">
+          <div className="topbar-left">
+            <button
+              type="button"
+              className="icon-btn mobile-menu-btn"
+              aria-label={mobileOpen ? "Close navigation" : "Open navigation"}
+              onClick={() => setMobileOpen((prev) => !prev)}
+            >
+              {mobileOpen ? <X size={18} /> : <Menu size={18} />}
+            </button>
+            <nav className="breadcrumbs" aria-label="Breadcrumb">
+              <span>RelayGrid</span>
+              <span aria-hidden="true">/</span>
+              <strong>{currentLabel}</strong>
+            </nav>
+          </div>
+
+          <div className="topbar-right">
+            <Link href="/settings" className="status-pill" title={`API endpoint: ${apiBaseUrl}`}>
+              <span
+                className={`status-dot ${
+                  apiStatus === "healthy" ? "ok" : apiStatus === "offline" ? "err" : "warn pulse"
+                }`}
+              />
+              <span>
+                {apiStatus === "healthy"
+                  ? "Healthy"
+                  : apiStatus === "offline"
+                    ? "Offline"
+                    : "Connecting"}
+              </span>
+            </Link>
+
+            <button
+              type="button"
+              className="cmd-trigger"
+              onClick={() => setCommandOpen(true)}
+              aria-label="Open command palette"
+            >
+              <Search size={13} />
+              <span className="cmd-label">Search…</span>
+              <kbd>⌘K</kbd>
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => setSendEventOpen(true)}
+            >
+              <Plus size={14} />
+              <span className="cmd-label">Send event</span>
+            </button>
+
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+              onClick={toggleTheme}
+            >
+              {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+            </button>
+          </div>
+        </header>
+
+        <main className="page-container">
+          {children}
+          <footer className="page-footer">
+            <span>RelayGrid · Durable webhook delivery infrastructure</span>
+            <a href="https://github.com/Raizeo/RelayGrid" target="_blank" rel="noreferrer">
+              GitHub <ArrowUpRight size={12} />
+            </a>
+          </footer>
+        </main>
       </div>
-    </aside>
-    <main className="main-content"><header className="topbar"><div className="breadcrumbs"><span>Acme workspace</span><span className="breadcrumb-slash">/</span><strong>{pageLabel}</strong></div><div className="topbar-actions"><span className="environment"><span className="environment-dot" />Development<ChevronDown size={13} /></span><span className="topbar-divider" /><button className="icon-button top-search" aria-label="Search events" onClick={() => router.push("/events")}><Command size={15} /><kbd>K</kbd></button><button className="icon-button notification-button" aria-label="Notifications" onClick={() => setNotice("You’re all caught up. Notifications are sample data.")}><Bell size={17} /><i /></button><button className="user-avatar top-avatar" aria-label="Profile" onClick={() => setNotice("Profile controls are part of the prototype.")}>V</button></div></header>
-      <div className="page-content">{children}<footer className="page-footer"><span>RelayGrid Console <span className="footer-version">Prototype · v0.2</span></span><span>Built for reliable webhook delivery <span className="footer-dot">·</span><a href="https://github.com/Raizeo/RelayGrid" target="_blank" rel="noreferrer">GitHub <ArrowUpRight size={12} /></a></span></footer></div>
-    </main>{notice && <div className="toast" role="status"><Zap size={15} />{notice}<button aria-label="Dismiss notification" onClick={() => setNotice("")}><X size={15} /></button></div>}
-  </div>;
+
+      <CommandPalette />
+      <SendEventModal />
+      <ToastViewport />
+    </div>
+  );
 }
