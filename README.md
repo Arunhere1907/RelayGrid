@@ -424,24 +424,31 @@ Compose builds its internal connection from the database settings and
 `POSTGRES_PASSWORD`. `DELIVERY_URL` selects the worker's single delivery
 target. Destination registration and fan-out are not implemented yet.
 
-| Variable | Default | Used by |
-|---|---|---|
-| `POSTGRES_PASSWORD` | (set in `.env`) | Compose PostgreSQL/API/worker |
-| `DATABASE_URL` | local PostgreSQL URL in `.env.example` | Local API/worker processes |
-| `RELAYGRID_API_KEY` | unset (no auth) | API: single-key `X-API-Key` check on `/v1` |
-| `RELAYGRID_CORS_ORIGINS` | `http://localhost:3000` | API browser origins (comma-separated) |
-| `MAX_EVENT_PAYLOAD_BYTES` | `1048576` | API ingestion size limit |
-| `DELIVERY_URL` | `http://127.0.0.1:8001/webhooks/test` | Worker single delivery target |
-| `DELIVERY_TIMEOUT_SECONDS` | `10` | Worker HTTP timeout |
-| `DELIVERY_MAX_RESPONSE_BYTES` | `65536` | Worker response drain cap (bytes) |
-| `PROCESSING_LEASE_SECONDS` | `60` | Worker claim lease |
-| `MAX_DELIVERY_ATTEMPTS` | `5` | Worker retry cap |
-| `WORKER_BATCH_SIZE` / `WORKER_CONCURRENCY` / `WORKER_POLL_INTERVAL` | `10` / `4` / `2` | Worker claiming and polling |
-| `RETRY_BACKOFF_BASE_SECONDS` / `RETRY_BACKOFF_MAX_SECONDS` | `2` / `300` | Worker retry backoff |
-| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` / `DB_POOL_RECYCLE_SECONDS` | `5` / `10` / `1800` | SQLAlchemy pool |
-| `LOG_LEVEL` | `INFO` | API and worker structured logs |
+| Variable | Default | Constraint | Used by |
+|---|---|---|---|
+| `POSTGRES_PASSWORD` | (set in `.env`) | non-empty | Compose PostgreSQL/API/worker |
+| `DATABASE_URL` | local PostgreSQL URL in `.env.example` | required unless `DATABASE_HOST` + `DATABASE_PASSWORD` are set | Local API/worker processes |
+| `DATABASE_HOST` / `DATABASE_PORT` | unset / `5432` | `1..65535` for port | Component DB connection |
+| `DATABASE_USER` / `DATABASE_NAME` | `relaygrid` / `relaygrid` | non-empty | Component DB connection |
+| `RELAYGRID_API_KEY` | unset (no auth) | optional string | API: single-key `X-API-Key` check on `/v1` |
+| `RELAYGRID_CORS_ORIGINS` | `http://localhost:3000` | comma-separated origins | API browser origins |
+| `MAX_EVENT_PAYLOAD_BYTES` | `1048576` | integer `>= 1024` | API ingestion size limit |
+| `DELIVERY_URL` | `http://127.0.0.1:8001/webhooks/test` | `http://` or `https://` URL | Worker single delivery target |
+| `DELIVERY_TIMEOUT_SECONDS` | `10` | finite number `>= 0.1` | Worker HTTP timeout |
+| `DELIVERY_MAX_RESPONSE_BYTES` | `65536` | integer `>= 0` | Worker response drain cap (bytes) |
+| `PROCESSING_LEASE_SECONDS` | `60` | finite number `>= DELIVERY_TIMEOUT_SECONDS + 1` | Worker claim lease |
+| `MAX_DELIVERY_ATTEMPTS` | `5` | integer `>= 1` | Worker retry cap |
+| `WORKER_BATCH_SIZE` | `10` | integer `>= 1` | Worker claim batch size |
+| `WORKER_CONCURRENCY` | `4` | integer `>= 1` | Worker thread pool size |
+| `WORKER_POLL_INTERVAL` | `2` | finite number `>= 0.1` | Worker idle poll interval (seconds) |
+| `RETRY_BACKOFF_BASE_SECONDS` | `2` | finite number `>= 0.1` | Worker retry backoff base |
+| `RETRY_BACKOFF_MAX_SECONDS` | `300` | finite number `>= RETRY_BACKOFF_BASE_SECONDS` | Worker retry backoff cap |
+| `DB_POOL_SIZE` | `5` | integer `>= 1` | SQLAlchemy pool size |
+| `DB_MAX_OVERFLOW` | `10` | integer `>= 0` | SQLAlchemy pool overflow |
+| `DB_POOL_RECYCLE_SECONDS` | `1800` | integer `>= 0` | SQLAlchemy connection recycle (seconds) |
+| `LOG_LEVEL` | `INFO` | `CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`, `NOTSET` | API and worker structured logs |
 
-Tracing variables (`OTEL_*`) are documented under [Tracing](#tracing). Metrics variables (`METRICS_ENABLED`, `WORKER_METRICS_*`) are documented under [Observability and Metrics](#observability-and-metrics).
+All backend settings are validated once at startup in `app/settings.py`; invalid types, out-of-range values, or missing database configuration fail immediately with an error naming the setting. Tracing variables (`OTEL_*`) are documented under [Tracing](#tracing). Metrics variables (`METRICS_ENABLED`, `WORKER_METRICS_*`) are documented under [Observability and Metrics](#observability-and-metrics).
 
 ### Install dependencies
 

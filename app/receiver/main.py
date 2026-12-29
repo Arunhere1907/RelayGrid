@@ -28,6 +28,7 @@ from app.metrics import (
     metrics_enabled,
     render_metrics,
 )
+from app.settings import get_settings
 
 
 class JsonFormatter(logging.Formatter):
@@ -46,11 +47,13 @@ class JsonFormatter(logging.Formatter):
         )
 
 
+_settings = get_settings()
+
 handler = logging.StreamHandler()
 handler.setFormatter(JsonFormatter())
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), handlers=[handler])
+logging.basicConfig(level=_settings.log_level, handlers=[handler])
 logger = logging.getLogger("relaygrid.api")
-MAX_EVENT_PAYLOAD_BYTES = max(1024, int(os.getenv("MAX_EVENT_PAYLOAD_BYTES", str(1024 * 1024))))
+MAX_EVENT_PAYLOAD_BYTES = _settings.api.max_event_payload_bytes
 
 telemetry.start("relaygrid-api")
 app = FastAPI(
@@ -67,11 +70,7 @@ app = FastAPI(
         "operation_spans": False,
     },
 )
-cors_origins = [
-    origin.strip()
-    for origin in os.getenv("RELAYGRID_CORS_ORIGINS", "http://localhost:3000").split(",")
-    if origin.strip()
-]
+cors_origins = list(_settings.api.cors_origins)
 
 
 class RequestIdMiddleware:

@@ -1,6 +1,5 @@
 import logging
 import json
-import os
 import random
 import signal
 import threading
@@ -26,20 +25,23 @@ from app.metrics import (
     WORKER_DELIVERY_ERRORS_TOTAL,
     metrics_enabled,
 )
+from app.settings import get_settings
 
+_settings = get_settings()
+_worker_settings = _settings.worker
 
-DELIVERY_URL = os.getenv("DELIVERY_URL", "http://127.0.0.1:8001/webhooks/test")
-BATCH_SIZE = max(1, int(os.getenv("WORKER_BATCH_SIZE", "10")))
-WORKER_CONCURRENCY = max(1, int(os.getenv("WORKER_CONCURRENCY", "4")))
-MAX_ATTEMPTS = max(1, int(os.getenv("MAX_DELIVERY_ATTEMPTS", "5")))
-POLL_INTERVAL = max(0.1, float(os.getenv("WORKER_POLL_INTERVAL", "2")))
-DELIVERY_TIMEOUT = max(0.1, float(os.getenv("DELIVERY_TIMEOUT_SECONDS", "10")))
-DELIVERY_MAX_RESPONSE_BYTES = max(0, int(os.getenv("DELIVERY_MAX_RESPONSE_BYTES", "65536")))
-PROCESSING_LEASE = max(DELIVERY_TIMEOUT + 1, float(os.getenv("PROCESSING_LEASE_SECONDS", "60")))
-BACKOFF_BASE = max(0.1, float(os.getenv("RETRY_BACKOFF_BASE_SECONDS", "2")))
-BACKOFF_MAX = max(BACKOFF_BASE, float(os.getenv("RETRY_BACKOFF_MAX_SECONDS", "300")))
-WORKER_METRICS_HOST = os.getenv("WORKER_METRICS_HOST", "127.0.0.1")
-WORKER_METRICS_PORT = max(0, int(os.getenv("WORKER_METRICS_PORT", "9000")))
+DELIVERY_URL = _worker_settings.delivery_url
+BATCH_SIZE = _worker_settings.batch_size
+WORKER_CONCURRENCY = _worker_settings.concurrency
+MAX_ATTEMPTS = _worker_settings.max_delivery_attempts
+POLL_INTERVAL = _worker_settings.poll_interval_seconds
+DELIVERY_TIMEOUT = _worker_settings.delivery_timeout_seconds
+DELIVERY_MAX_RESPONSE_BYTES = _worker_settings.delivery_max_response_bytes
+PROCESSING_LEASE = _worker_settings.processing_lease_seconds
+BACKOFF_BASE = _worker_settings.retry_backoff_base_seconds
+BACKOFF_MAX = _worker_settings.retry_backoff_max_seconds
+WORKER_METRICS_HOST = _worker_settings.metrics_host
+WORKER_METRICS_PORT = _worker_settings.metrics_port
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
@@ -71,7 +73,7 @@ class JsonFormatter(logging.Formatter):
 
 logging_handler = logging.StreamHandler()
 logging_handler.setFormatter(JsonFormatter())
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), handlers=[logging_handler])
+logging.basicConfig(level=_settings.log_level, handlers=[logging_handler])
 logger = logging.getLogger("relaygrid.worker")
 stopping = threading.Event()
 

@@ -2,12 +2,12 @@ import os
 
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Histogram, generate_latest
 
-DISABLED_VALUES = {"0", "false", "no", "off"}
+from app.settings import parse_bool_str
 
 
 def metrics_enabled() -> bool:
     """Return whether Prometheus metrics collection and exposition are enabled."""
-    return os.getenv("METRICS_ENABLED", "true").strip().lower() not in DISABLED_VALUES
+    return parse_bool_str(os.getenv("METRICS_ENABLED"), name="METRICS_ENABLED", default=True)
 
 
 EVENTS_INGESTED_TOTAL = Counter(

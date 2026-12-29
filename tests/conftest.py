@@ -8,6 +8,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+os.environ.setdefault("DATABASE_URL", "sqlite://")
+
 from app.db import migrate as migrations
 from app.db.database import Base
 from app.receiver import main as receiver
