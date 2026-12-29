@@ -65,12 +65,85 @@ def test_migration_can_run_again(postgres, migrate):
     indexes = {table: inspect(engine).get_indexes(table) for table in before}
     ids = add_events(postgres, 2)
 
-    migrate()
+    applied = migrate()
 
+    assert applied == []
     assert {table: columns(engine, table) for table in inspect(engine).get_table_names()} == before
     assert {table: inspect(engine).get_indexes(table) for table in before} == indexes
     with postgres() as db:
         assert set(db.scalars(select(Event.id))) == ids
+        versions = db.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
+        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+
+
+def test_migration_runs_non_idempotent_file_only_once(postgres, migrate, tmp_path):
+    first = tmp_path / "0001_durable_delivery.sql"
+    second = tmp_path / "0002_trace_context.sql"
+    third = tmp_path / "0003_non_idempotent.sql"
+    first.write_text("-- baseline already applied", encoding="utf-8")
+    second.write_text("-- baseline already applied", encoding="utf-8")
+    third.write_text("CREATE TABLE migration_once_probe (id integer PRIMARY KEY);", encoding="utf-8")
+
+    assert migrate(migration_dir=tmp_path) == ["0003_non_idempotent.sql"]
+    assert migrate(migration_dir=tmp_path) == []
+
+
+def test_migration_adopts_existing_schema_without_reapplying(postgres_url, migrate):
+    # First install schema normally, then simulate a pre-tracking database by dropping schema_migrations.
+    migrate()
+    engine = create_engine(postgres_url)
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE schema_migrations"))
+        conn.execute(
+            text("INSERT INTO events (id, event_type, payload, status) VALUES (:id, 'keep.me', '{\"ok\": true}', 'pending')"),
+            {"id": uuid4()},
+        )
+
+    assert migrate() == []
+    with engine.connect() as conn:
+        versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
+        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+        assert conn.execute(text("SELECT count(*) FROM events WHERE event_type = 'keep.me'")).scalar_one() == 1
+    engine.dispose()
+
+
+def test_failed_migration_rolls_back_and_is_not_recorded(postgres, migrate, tmp_path):
+    (tmp_path / "0001_durable_delivery.sql").write_text("-- baseline", encoding="utf-8")
+    (tmp_path / "0002_trace_context.sql").write_text("-- baseline", encoding="utf-8")
+    (tmp_path / "0003_broken.sql").write_text(
+        "CREATE TABLE should_roll_back (id integer PRIMARY KEY); SELECT 1 / 0;",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(Exception):
+        migrate(migration_dir=tmp_path)
+
+    engine = postgres.kw["bind"]
+    assert "should_roll_back" not in inspect(engine).get_table_names()
+    with engine.connect() as conn:
+        versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
+        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+
+
+def test_concurrent_migration_runners_serialize_cleanly(postgres_url, migrate, tmp_path):
+    migrate()
+    (tmp_path / "0001_durable_delivery.sql").write_text("-- baseline", encoding="utf-8")
+    (tmp_path / "0002_trace_context.sql").write_text("-- baseline", encoding="utf-8")
+    (tmp_path / "0003_concurrent.sql").write_text(
+        "CREATE TABLE concurrent_migration_probe (id integer PRIMARY KEY);",
+        encoding="utf-8",
+    )
+    start = Barrier(3)
+
+    def run(_):
+        start.wait(10)
+        return migrate(migration_dir=tmp_path)
+
+    with ThreadPoolExecutor(3) as pool:
+        results = list(pool.map(run, range(3)))
+
+    assert sorted(len(r) for r in results) == [0, 0, 1]
+    assert [r for r in results if r] == [["0003_concurrent.sql"]]
 
 
 def test_migration_keeps_events_of_the_original_table(postgres_url, migrate, monkeypatch):
