@@ -178,3 +178,29 @@ def test_two_requests_with_one_idempotency_key_store_one_event(postgres):
     assert sorted((first_code, second_code)) == [200, 202]
     with postgres() as db:
         assert db.scalar(select(func.count()).select_from(Event)) == 1
+
+
+def test_claim_events_uses_postgres_clock_not_skewed_python_clock(postgres, monkeypatch):
+    monkeypatch.setattr(worker, "PROCESSING_LEASE", 60)
+    with postgres() as db:
+        db_now = db.scalar(select(func.transaction_timestamp()))
+        event = Event(
+            event_type="test.clock",
+            payload={},
+            status="processing",
+            attempts=1,
+            processing_started_at=db_now,
+        )
+        db.add(event)
+        db.commit()
+        event_id = event.id
+
+    class SkewedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return db_now + timedelta(hours=2)
+
+    monkeypatch.setattr(worker, "datetime", SkewedDateTime)
+    assert worker.claim_events() == []
+    with postgres() as db:
+        assert db.get(Event, event_id).status == "processing"

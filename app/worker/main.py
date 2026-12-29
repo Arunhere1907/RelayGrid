@@ -13,7 +13,7 @@ import httpx
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind, StatusCode
 from prometheus_client import start_http_server
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 
 from app import telemetry
 from app.db.database import SessionLocal
@@ -21,6 +21,7 @@ from app.db.models import DeliveryAttempt, Event
 from app.metrics import (
     DELIVERY_ATTEMPTS_TOTAL,
     DELIVERY_DURATION_SECONDS,
+    EVENTS_EXHAUSTED_TOTAL,
     WORKER_EVENTS_CLAIMED_TOTAL,
     WORKER_DELIVERY_ERRORS_TOTAL,
     metrics_enabled,
@@ -82,6 +83,13 @@ def aware_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
+def _db_now(db) -> datetime:
+    """Return the PostgreSQL transaction clock (or aware UTC now on SQLite)."""
+    if db.get_bind().dialect.name == "postgresql":
+        return aware_utc(db.scalar(select(func.transaction_timestamp())))
+    return datetime.now(timezone.utc)
+
+
 def retry_delay(attempt_number: int, rng: random.Random | None = None) -> float:
     upper = min(BACKOFF_MAX, BACKOFF_BASE * (2 ** max(0, attempt_number - 1)))
     return (rng or random).uniform(upper * 0.5, upper)
@@ -89,19 +97,23 @@ def retry_delay(attempt_number: int, rng: random.Random | None = None) -> float:
 
 def claim_events(now: datetime | None = None, batch_size: int | None = None) -> list[tuple[UUID, UUID]]:
     """Claim due or lease-expired events and persist an in-flight attempt."""
-    now = now or datetime.now(timezone.utc)
-    lease_cutoff = now - timedelta(seconds=PROCESSING_LEASE)
     claimed: list[tuple[UUID, UUID]] = []
     traces: list[tuple[str | None, dict[str, str | int]]] = []
+    interrupted_count = 0
+    exhausted_count = 0
+    fresh_claimed = 0
+    reclaimed_claimed = 0
     started = time.time_ns()
     # The queries belong to no event yet, and most of the time they find none.
     with suppress_instrumentation(), SessionLocal() as db, db.begin():
+        effective_now = aware_utc(now) if now is not None else _db_now(db)
+        lease_cutoff = effective_now - timedelta(seconds=PROCESSING_LEASE)
         candidates = db.scalars(
             select(Event)
             .where(
                 or_(
                     (Event.status.in_(("pending", "retry_scheduled")))
-                    & or_(Event.next_attempt_at.is_(None), Event.next_attempt_at <= now),
+                    & or_(Event.next_attempt_at.is_(None), Event.next_attempt_at <= effective_now),
                     (Event.status == "processing") & (Event.processing_started_at <= lease_cutoff),
                 )
             )
@@ -113,40 +125,50 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
         for event in candidates:
             is_reclaimed = event.status == "processing"
             if is_reclaimed:
-                previous = db.scalar(
+                stale_attempts = db.scalars(
                     select(DeliveryAttempt)
                     .where(DeliveryAttempt.event_id == event.id, DeliveryAttempt.status == "processing")
                     .order_by(DeliveryAttempt.attempt_number.desc())
-                    .limit(1)
-                )
-                if previous:
+                ).all()
+                for previous in stale_attempts:
                     previous.status = "interrupted"
                     previous.error = "Worker lease expired before attempt completed"
-                    previous.completed_at = now
-                    previous.duration_ms = max(0, int((now - aware_utc(previous.started_at)).total_seconds() * 1000))
-                    if metrics_enabled():
-                        DELIVERY_ATTEMPTS_TOTAL.labels(outcome="interrupted").inc()
+                    previous.completed_at = effective_now
+                    previous.duration_ms = max(
+                        0, int((effective_now - aware_utc(previous.started_at)).total_seconds() * 1000)
+                    )
+                    interrupted_count += 1
 
             if event.attempts >= MAX_ATTEMPTS:
                 event.status = "failed"
                 event.last_error = event.last_error or "Maximum delivery attempts exhausted after worker interruption"
                 event.processing_started_at = None
-                if metrics_enabled():
-                    DELIVERY_ATTEMPTS_TOTAL.labels(outcome="failed").inc()
+                event.next_attempt_at = None
+                exhausted_count += 1
                 continue
 
             event.attempts += 1
             event.status = "processing"
-            event.processing_started_at = now
-            attempt = DeliveryAttempt(event_id=event.id, attempt_number=event.attempts, started_at=now)
+            event.processing_started_at = effective_now
+            attempt = DeliveryAttempt(event_id=event.id, attempt_number=event.attempts, started_at=effective_now)
             db.add(attempt)
             db.flush()
             claimed.append((event.id, attempt.id))
-            if metrics_enabled():
-                WORKER_EVENTS_CLAIMED_TOTAL.labels(
-                    claim_type="reclaimed" if is_reclaimed else "fresh"
-                ).inc()
+            if is_reclaimed:
+                reclaimed_claimed += 1
+            else:
+                fresh_claimed += 1
             traces.append((event.traceparent, trace_attributes(event)))
+
+    if metrics_enabled():
+        if interrupted_count:
+            DELIVERY_ATTEMPTS_TOTAL.labels(outcome="interrupted").inc(interrupted_count)
+        if exhausted_count:
+            EVENTS_EXHAUSTED_TOTAL.inc(exhausted_count)
+        if fresh_claimed:
+            WORKER_EVENTS_CLAIMED_TOTAL.labels(claim_type="fresh").inc(fresh_claimed)
+        if reclaimed_claimed:
+            WORKER_EVENTS_CLAIMED_TOTAL.labels(claim_type="reclaimed").inc(reclaimed_claimed)
 
     for traceparent, attributes in traces:
         with telemetry.span(
@@ -222,9 +244,9 @@ def send_and_record(
 
     elapsed_seconds = max(0.0, time.monotonic() - started)
     duration_ms = max(0, int(elapsed_seconds * 1000))
-    now = datetime.now(timezone.utc)
     outcome: str | None = None
     with SessionLocal() as db, db.begin():
+        now = _db_now(db)
         event = db.scalar(select(Event).where(Event.id == event_id).with_for_update())
         attempt = db.get(DeliveryAttempt, attempt_id)
         if event is None or attempt is None or attempt.status != "processing":
