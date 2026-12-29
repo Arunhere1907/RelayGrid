@@ -1,0 +1,46 @@
+name: Technical task
+description: Propose an architecture, infrastructure, reliability, testing, or documentation task.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What engineering gap, risk, or bottleneck does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: current
+    attributes:
+      label: Existing behaviour
+      description: Describe the current code path, config, or workflow with file references.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      description: Describe the target state after this task is complete.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Technical scope & acceptance criteria
+      description: List the key files/modules and concrete, testable acceptance criteria.
+    validations:
+      required: true
+  - type: textarea
+    id: testing
+    attributes:
+      label: Testing requirements
+      description: Unit, integration, PostgreSQL, or end-to-end checks required.
+    validations:
+      required: true
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Dependencies & non-goals
+      description: Note blocking issues and anything explicitly out of scope.
+    validations:
+      required: false
