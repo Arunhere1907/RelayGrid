@@ -7,6 +7,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 from uuid import UUID
 
@@ -38,6 +39,7 @@ DELIVERY_MAX_RESPONSE_BYTES = max(0, int(os.getenv("DELIVERY_MAX_RESPONSE_BYTES"
 PROCESSING_LEASE = max(DELIVERY_TIMEOUT + 1, float(os.getenv("PROCESSING_LEASE_SECONDS", "60")))
 BACKOFF_BASE = max(0.1, float(os.getenv("RETRY_BACKOFF_BASE_SECONDS", "2")))
 BACKOFF_MAX = max(BACKOFF_BASE, float(os.getenv("RETRY_BACKOFF_MAX_SECONDS", "300")))
+RETRY_AFTER_MAX_SECONDS = max(0.0, float(os.getenv("RETRY_AFTER_MAX_SECONDS", "86400")))
 WORKER_METRICS_HOST = os.getenv("WORKER_METRICS_HOST", "127.0.0.1")
 WORKER_METRICS_PORT = max(0, int(os.getenv("WORKER_METRICS_PORT", "9000")))
 
@@ -83,6 +85,32 @@ def aware_utc(value: datetime) -> datetime:
 def retry_delay(attempt_number: int, rng: random.Random | None = None) -> float:
     upper = min(BACKOFF_MAX, BACKOFF_BASE * (2 ** max(0, attempt_number - 1)))
     return (rng or random).uniform(upper * 0.5, upper)
+
+
+def parse_retry_after(header_value: str | None, now: datetime) -> datetime | None:
+    """Parse an HTTP Retry-After header into a bounded UTC datetime, or None if invalid/past."""
+    if not header_value:
+        return None
+    raw = header_value.strip()
+    if not raw:
+        return None
+    reference = aware_utc(now)
+    max_at = reference + timedelta(seconds=RETRY_AFTER_MAX_SECONDS)
+    if raw.isascii() and raw.isdigit():
+        delay = int(raw)
+        if delay <= 0:
+            return None
+        return min(reference + timedelta(seconds=min(delay, RETRY_AFTER_MAX_SECONDS)), max_at)
+    try:
+        parsed = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if parsed is None:
+        return None
+    target = aware_utc(parsed)
+    if target <= reference:
+        return None
+    return min(target, max_at)
 
 
 def claim_events(now: datetime | None = None, batch_size: int | None = None) -> list[tuple[UUID, UUID]]:
@@ -199,6 +227,7 @@ def send_and_record(
     client = client or httpx.Client(timeout=DELIVERY_TIMEOUT, follow_redirects=False)
     started = time.monotonic()
     response_status: int | None = None
+    retry_after_header: str | None = None
     error: str | None = None
     retryable = True
 
@@ -210,6 +239,8 @@ def send_and_record(
             else:
                 error = f"Destination returned HTTP {response.status_code}"
                 retryable = response.status_code in (408, 425, 429) or response.status_code >= 500
+                if retryable:
+                    retry_after_header = response.headers.get("Retry-After")
             _drain_response(response, DELIVERY_MAX_RESPONSE_BYTES)
     except httpx.RequestError as exc:
         error = f"{type(exc).__name__}: {exc}"
@@ -244,6 +275,9 @@ def send_and_record(
             outcome = "retry_scheduled"
             delay = retry_delay(event.attempts)
             retry_at = now + timedelta(seconds=delay)
+            upstream_retry_at = parse_retry_after(retry_after_header, now)
+            if upstream_retry_at is not None and upstream_retry_at > retry_at:
+                retry_at = upstream_retry_at
             attempt.status = "retry_scheduled"
             attempt.next_retry_at = retry_at
             event.status = "retry_scheduled"

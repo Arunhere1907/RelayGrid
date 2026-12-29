@@ -331,3 +331,86 @@ def test_response_body_is_never_logged_or_persisted(database, monkeypatch, caplo
                 assert secret not in (attempt.error or "")
 
     assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("status_code", [429, 503])
+def test_retry_after_delay_seconds_schedules_at_least_upstream_delay(database, monkeypatch, status_code):
+    from email.utils import format_datetime
+
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now
+
+    monkeypatch.setattr(worker, "datetime", FixedDateTime)
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(worker, "retry_delay", lambda _attempt: 5.0)
+    monkeypatch.setattr(worker, "RETRY_AFTER_MAX_SECONDS", 3600.0)
+
+    event_id = make_event(database)
+    claimed = worker.claim_events(now=fixed_now)
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(status_code, headers={"Retry-After": "120"})
+    )
+    with httpx.Client(transport=transport) as client:
+        worker.deliver_event(*claimed[0], client=client)
+
+    expected = fixed_now + timedelta(seconds=120)
+    with database() as db:
+        event = db.get(Event, event_id)
+        attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
+        assert event.status == "retry_scheduled"
+        assert worker.aware_utc(event.next_attempt_at) == expected
+        assert worker.aware_utc(attempt.next_retry_at) == expected
+
+    # Not due before upstream Retry-After, due at exact timestamp.
+    assert worker.claim_events(now=expected - timedelta(seconds=1)) == []
+    assert len(worker.claim_events(now=expected)) == 1
+
+    # Verify HTTP-date format parses identically and ignores past/malformed values.
+    http_date = format_datetime(fixed_now + timedelta(seconds=90), usegmt=True)
+    assert worker.parse_retry_after(http_date, fixed_now) == fixed_now + timedelta(seconds=90)
+    assert worker.parse_retry_after("999999999", fixed_now) == fixed_now + timedelta(seconds=3600)
+    assert worker.parse_retry_after("-10", fixed_now) is None
+    assert worker.parse_retry_after("0", fixed_now) is None
+    assert worker.parse_retry_after("not-a-date", fixed_now) is None
+    assert worker.parse_retry_after(format_datetime(fixed_now - timedelta(seconds=5), usegmt=True), fixed_now) is None
+
+
+def test_retry_after_shorter_than_backoff_keeps_backoff_and_ignores_terminal(database, monkeypatch):
+    fixed_now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now
+
+    monkeypatch.setattr(worker, "datetime", FixedDateTime)
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(worker, "retry_delay", lambda _attempt: 30.0)
+
+    event_id = make_event(database)
+    claimed = worker.claim_events(now=fixed_now)
+    transport = httpx.MockTransport(lambda _request: httpx.Response(503, headers={"Retry-After": "5"}))
+    with httpx.Client(transport=transport) as client:
+        worker.deliver_event(*claimed[0], client=client)
+
+    with database() as db:
+        event = db.get(Event, event_id)
+        assert worker.aware_utc(event.next_attempt_at) == fixed_now + timedelta(seconds=30)
+
+    # Non-retryable 400 with Retry-After must remain terminal.
+    bad_event_id = make_event(database)
+    claimed = worker.claim_events(now=fixed_now)
+    bad_transport = httpx.MockTransport(lambda _request: httpx.Response(400, headers={"Retry-After": "60"}))
+    with httpx.Client(transport=bad_transport) as client:
+        worker.deliver_event(*claimed[0], client=client)
+
+    with database() as db:
+        bad_event = db.get(Event, bad_event_id)
+        assert bad_event.status == "failed"
+        assert bad_event.next_attempt_at is None
