@@ -17,7 +17,18 @@ export const DEFAULT_API_BASE_URL =
   process.env.NEXT_PUBLIC_RELAYGRID_API_URL ?? "http://localhost:8001";
 
 const STORAGE_BASE_URL_KEY = "relaygrid.api_base_url";
-const STORAGE_SESSION_KEY = "relaygrid.session_api_key";
+let inMemoryApiKey = "";
+
+function normalizeHttpBaseUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -34,15 +45,17 @@ export class ApiError extends Error {
 }
 
 export function getApiBaseUrl(): string {
-  if (typeof window === "undefined") return DEFAULT_API_BASE_URL;
-  const stored = window.localStorage.getItem(STORAGE_BASE_URL_KEY)?.trim();
-  return stored ? stored.replace(/\/+$/, "") : DEFAULT_API_BASE_URL.replace(/\/+$/, "");
+  const fallback = normalizeHttpBaseUrl(DEFAULT_API_BASE_URL) ?? "http://localhost:8001";
+  if (typeof window === "undefined") return fallback;
+  const stored = window.localStorage.getItem(STORAGE_BASE_URL_KEY);
+  return (stored ? normalizeHttpBaseUrl(stored) : null) ?? fallback;
 }
 
 export function setApiBaseUrl(url: string): void {
   if (typeof window === "undefined") return;
-  const clean = url.trim().replace(/\/+$/, "");
-  if (!clean || clean === DEFAULT_API_BASE_URL.replace(/\/+$/, "")) {
+  const fallback = normalizeHttpBaseUrl(DEFAULT_API_BASE_URL) ?? "http://localhost:8001";
+  const clean = normalizeHttpBaseUrl(url);
+  if (!clean || clean === fallback) {
     window.localStorage.removeItem(STORAGE_BASE_URL_KEY);
   } else {
     window.localStorage.setItem(STORAGE_BASE_URL_KEY, clean);
@@ -50,17 +63,11 @@ export function setApiBaseUrl(url: string): void {
 }
 
 export function getSessionApiKey(): string {
-  if (typeof window === "undefined") return "";
-  return window.sessionStorage.getItem(STORAGE_SESSION_KEY) ?? "";
+  return inMemoryApiKey;
 }
 
 export function setSessionApiKey(key: string): void {
-  if (typeof window === "undefined") return;
-  if (!key) {
-    window.sessionStorage.removeItem(STORAGE_SESSION_KEY);
-  } else {
-    window.sessionStorage.setItem(STORAGE_SESSION_KEY, key);
-  }
+  inMemoryApiKey = key;
 }
 
 function parseErrorDetail(body: unknown, fallback: string): string {

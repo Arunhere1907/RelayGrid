@@ -105,7 +105,7 @@ export function SettingsView() {
                   type="password"
                   value={apiKeyInput}
                   onChange={(e) => setApiKeyInput(e.target.value)}
-                  placeholder="Stored in sessionStorage only"
+                  placeholder="Held in memory for this tab only"
                   autoComplete="off"
                 />
                 <button type="button" className="btn btn-secondary btn-sm" onClick={handleClearKey}>
@@ -114,9 +114,10 @@ export function SettingsView() {
               </div>
             </label>
 
-            <InfoBanner title="Browser-session scope" tone="warn">
-              API keys entered here stay strictly in browser <code>sessionStorage</code> for local/dev use. For
-              production deployments, route requests through a server-side proxy (#40).
+            <InfoBanner title="In-memory session scope" tone="warn">
+              API keys entered here are held strictly in memory for this browser tab (never written to
+              <code>localStorage</code> or <code>sessionStorage</code>). For production deployments, route
+              requests through a server-side proxy (#40).
             </InfoBanner>
 
             <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
