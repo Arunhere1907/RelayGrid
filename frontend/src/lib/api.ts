@@ -108,10 +108,14 @@ async function request<T>(
     if (error instanceof DOMException && error.name === "AbortError") {
       throw error;
     }
-    throw new ApiError(
-      0,
-      `Unable to reach RelayGrid API at ${baseUrl}. Ensure the API is running on that port (uvicorn app.receiver.main:app --port 8001 or docker compose up -d) and allows this origin in RELAYGRID_CORS_ORIGINS.`,
-    );
+    const isHttpsToLocalHttp =
+      typeof window !== "undefined" &&
+      window.location.protocol === "https:" &&
+      /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(baseUrl);
+    const detail = isHttpsToLocalHttp
+      ? `Cannot call local HTTP API (${baseUrl}) from this HTTPS page (${window.location.origin}). Browsers block HTTPS → localhost requests via Private Network Access / Mixed Content. Open the local frontend (e.g. http://localhost:3001) or set NEXT_PUBLIC_RELAYGRID_API_URL to a public HTTPS backend.`
+      : `Unable to reach RelayGrid API at ${baseUrl}. Ensure the API is running on that port (uvicorn app.receiver.main:app --port 8001 or docker compose up -d) and allows this origin in RELAYGRID_CORS_ORIGINS.`;
+    throw new ApiError(0, detail);
   }
 
   const requestId = response.headers.get("X-Request-ID") ?? undefined;
