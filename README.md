@@ -252,8 +252,14 @@ key returns the original event. Requests return `202 Accepted` when persisted
 and `200 OK` for a duplicate key. Responses include an `X-Request-ID` header.
 
 When `RELAYGRID_API_KEY` is set, `/v1` endpoints require the matching
-`X-API-Key` header. This is single-key protection; tenant isolation and a
-production identity system are not implemented. Configure browser origins with
+`X-API-Key` header. Authentication fails closed: starting the API without a
+non-empty `RELAYGRID_API_KEY` fails unless `RELAYGRID_AUTH_DISABLED=true` is
+explicitly set for local-only development (with `RELAYGRID_API_KEY` unset).
+`POST /webhooks/test` is disabled by default (returning `404`) and is enabled
+only when `ENABLE_TEST_WEBHOOK=true`. Local `compose.yaml` enables
+`ENABLE_TEST_WEBHOOK=true` so the default worker target works out of the box.
+This is single-key protection; tenant isolation and a production identity
+system are not implemented. Configure browser origins with
 `RELAYGRID_CORS_ORIGINS` as a comma-separated list.
 Ingestion rejects event payloads larger than `MAX_EVENT_PAYLOAD_BYTES`
 (default 1 MiB).

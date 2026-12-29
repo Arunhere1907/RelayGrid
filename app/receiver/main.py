@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -55,11 +56,53 @@ logging.basicConfig(level=_settings.log_level, handlers=[handler])
 logger = logging.getLogger("relaygrid.api")
 MAX_EVENT_PAYLOAD_BYTES = _settings.api.max_event_payload_bytes
 
+TRUTHY_VALUES = {"1", "true", "yes", "on"}
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in TRUTHY_VALUES
+
+
+def auth_disabled() -> bool:
+    return _env_flag("RELAYGRID_AUTH_DISABLED", default=False)
+
+
+def test_webhook_enabled() -> bool:
+    return _env_flag("ENABLE_TEST_WEBHOOK", default=False)
+
+
+def validate_auth_config() -> None:
+    raw_key = os.getenv("RELAYGRID_API_KEY")
+    if raw_key is not None and not raw_key.strip():
+        if raw_key == "" and auth_disabled():
+            return
+        raise RuntimeError(
+            "RELAYGRID_API_KEY cannot be empty or whitespace. "
+            "Set a non-empty key or explicitly set RELAYGRID_AUTH_DISABLED=true for local development."
+        )
+    if not raw_key and not auth_disabled():
+        raise RuntimeError(
+            "RELAYGRID_API_KEY must be set unless RELAYGRID_AUTH_DISABLED=true is explicitly enabled for local development."
+        )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    validate_auth_config()
+    if auth_disabled() and not os.getenv("RELAYGRID_API_KEY"):
+        logger.warning("auth_disabled_local_mode")
+    yield
+
+
 telemetry.start("relaygrid-api")
 app = FastAPI(
     title="RelayGrid",
     description="Durable webhook event ingestion and delivery",
     version="0.2.0",
+    lifespan=lifespan,
     telemetry={
         # An exporter of its own would send every attribute.
         "auto_configure": False,
@@ -208,8 +251,16 @@ class AttemptResponse(BaseModel):
 
 async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
     expected = os.getenv("RELAYGRID_API_KEY")
-    if expected and (x_api_key is None or not hmac.compare_digest(x_api_key, expected)):
-        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    if expected is not None and expected.strip():
+        if x_api_key is None or not hmac.compare_digest(
+            x_api_key.encode("utf-8"),
+            expected.encode("utf-8"),
+        ):
+            raise HTTPException(status_code=401, detail="Invalid or missing API key")
+        return
+    if auth_disabled() and expected in (None, ""):
+        return
+    raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
 def request_id_for(request: Request) -> str:
@@ -447,4 +498,6 @@ def replay_event(
 
 @app.post("/webhooks/test")
 def test_webhook(payload: dict[str, Any]):
+    if not test_webhook_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
     return {"received": True, "message": "Webhook successfully delivered"}
