@@ -17,7 +17,18 @@ export const DEFAULT_API_BASE_URL =
   process.env.NEXT_PUBLIC_RELAYGRID_API_URL ?? "http://localhost:8001";
 
 const STORAGE_BASE_URL_KEY = "relaygrid.api_base_url";
-const STORAGE_SESSION_KEY = "relaygrid.session_api_key";
+let inMemoryApiKey = "";
+
+function normalizeHttpBaseUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -34,15 +45,17 @@ export class ApiError extends Error {
 }
 
 export function getApiBaseUrl(): string {
-  if (typeof window === "undefined") return DEFAULT_API_BASE_URL;
-  const stored = window.localStorage.getItem(STORAGE_BASE_URL_KEY)?.trim();
-  return stored ? stored.replace(/\/+$/, "") : DEFAULT_API_BASE_URL.replace(/\/+$/, "");
+  const fallback = normalizeHttpBaseUrl(DEFAULT_API_BASE_URL) ?? "http://localhost:8001";
+  if (typeof window === "undefined") return fallback;
+  const stored = window.localStorage.getItem(STORAGE_BASE_URL_KEY);
+  return (stored ? normalizeHttpBaseUrl(stored) : null) ?? fallback;
 }
 
 export function setApiBaseUrl(url: string): void {
   if (typeof window === "undefined") return;
-  const clean = url.trim().replace(/\/+$/, "");
-  if (!clean || clean === DEFAULT_API_BASE_URL.replace(/\/+$/, "")) {
+  const fallback = normalizeHttpBaseUrl(DEFAULT_API_BASE_URL) ?? "http://localhost:8001";
+  const clean = normalizeHttpBaseUrl(url);
+  if (!clean || clean === fallback) {
     window.localStorage.removeItem(STORAGE_BASE_URL_KEY);
   } else {
     window.localStorage.setItem(STORAGE_BASE_URL_KEY, clean);
@@ -50,17 +63,11 @@ export function setApiBaseUrl(url: string): void {
 }
 
 export function getSessionApiKey(): string {
-  if (typeof window === "undefined") return "";
-  return window.sessionStorage.getItem(STORAGE_SESSION_KEY) ?? "";
+  return inMemoryApiKey;
 }
 
 export function setSessionApiKey(key: string): void {
-  if (typeof window === "undefined") return;
-  if (!key) {
-    window.sessionStorage.removeItem(STORAGE_SESSION_KEY);
-  } else {
-    window.sessionStorage.setItem(STORAGE_SESSION_KEY, key);
-  }
+  inMemoryApiKey = key;
 }
 
 function parseErrorDetail(body: unknown, fallback: string): string {
@@ -101,7 +108,14 @@ async function request<T>(
     if (error instanceof DOMException && error.name === "AbortError") {
       throw error;
     }
-    throw new ApiError(0, `Unable to reach RelayGrid API at ${baseUrl}`);
+    const isHttpsToLocalHttp =
+      typeof window !== "undefined" &&
+      window.location.protocol === "https:" &&
+      /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(baseUrl);
+    const detail = isHttpsToLocalHttp
+      ? `Cannot call local HTTP API (${baseUrl}) from this HTTPS page (${window.location.origin}). Browsers block HTTPS → localhost requests via Private Network Access / Mixed Content. Open the local frontend (e.g. http://localhost:3001) or set NEXT_PUBLIC_RELAYGRID_API_URL to a public HTTPS backend.`
+      : `Unable to reach RelayGrid API at ${baseUrl}. Ensure the API is running on that port (uvicorn app.receiver.main:app --port 8001 or docker compose up -d) and allows this origin in RELAYGRID_CORS_ORIGINS.`;
+    throw new ApiError(0, detail);
   }
 
   const requestId = response.headers.get("X-Request-ID") ?? undefined;
@@ -118,8 +132,10 @@ async function request<T>(
   if (!response.ok) {
     const fallback =
       response.status === 401
-        ? "Authentication required. Configure your session API key in Settings."
-        : `RelayGrid API returned HTTP ${response.status}`;
+        ? "Authentication required. Configure your in-memory API key in Settings or enable RELAYGRID_AUTH_DISABLED=true for local development."
+        : response.status === 503
+          ? "RelayGrid API is reachable, but the database or schema is not ready. Run python -m app.db.migrate and verify PostgreSQL."
+          : `RelayGrid API returned HTTP ${response.status}`;
     throw new ApiError(response.status, parseErrorDetail(parsed, fallback), requestId);
   }
 

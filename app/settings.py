@@ -36,7 +36,7 @@ class ApiSettings:
     """HTTP API receiver settings."""
 
     api_key: str | None = None
-    cors_origins: tuple[str, ...] = ("http://localhost:3000",)
+    cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
     max_event_payload_bytes: int = 1_048_576
 
 
@@ -168,7 +168,7 @@ def _parse_log_level(env: Mapping[str, str], name: str = "LOG_LEVEL", default: s
 def _parse_cors_origins(
     env: Mapping[str, str],
     name: str = "RELAYGRID_CORS_ORIGINS",
-    default: str = "http://localhost:3000",
+    default: str = "http://localhost:3000,http://127.0.0.1:3000",
 ) -> tuple[str, ...]:
     raw = env.get(name)
     source = default if raw is None else raw

@@ -20,7 +20,7 @@ def test_defaults_with_database_url():
     assert settings.database.pool_recycle_seconds == 1800
 
     assert settings.api.api_key is None
-    assert settings.api.cors_origins == ("http://localhost:3000",)
+    assert settings.api.cors_origins == ("http://localhost:3000", "http://127.0.0.1:3000")
     assert settings.api.max_event_payload_bytes == 1_048_576
 
     assert settings.worker.delivery_url == "http://127.0.0.1:8001/webhooks/test"
@@ -53,7 +53,7 @@ def test_env_example_preserves_valid_defaults():
     settings = load_settings(env=parsed)
     assert settings.database.url == parsed["DATABASE_URL"]
     assert settings.api.api_key is None
-    assert settings.api.cors_origins == ("http://localhost:3000",)
+    assert settings.api.cors_origins == ("http://localhost:3000", "http://127.0.0.1:3000")
     assert settings.api.max_event_payload_bytes == 1_048_576
     assert settings.worker.batch_size == 10
     assert settings.worker.concurrency == 4

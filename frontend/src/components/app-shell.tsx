@@ -179,7 +179,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
           </div>
 
           <div className="topbar-right">
-            <Link href="/settings" className="status-pill" title={`API endpoint: ${apiBaseUrl}`}>
+            <Link href="/settings" className="status-pill" title="API connection settings">
               <span
                 className={`status-dot ${
                   apiStatus === "healthy" ? "ok" : apiStatus === "offline" ? "err" : "warn pulse"
