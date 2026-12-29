@@ -6,7 +6,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
@@ -14,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import func, select, text
+from sqlalchemy import String, cast, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -29,6 +29,7 @@ from app.metrics import (
     metrics_enabled,
     render_metrics,
 )
+from app.receiver.console_api import create_console_router
 from app.settings import get_settings
 
 
@@ -385,6 +386,10 @@ def list_events(
     offset: int = Query(default=0, ge=0),
     status: str | None = None,
     event_type: str | None = None,
+    q: Annotated[str | None, Query(max_length=255)] = None,
+    created_after: Annotated[datetime | None, Query()] = None,
+    created_before: Annotated[datetime | None, Query()] = None,
+    sort: Annotated[Literal["newest", "oldest", "attempts_desc"], Query()] = "newest",
     db: Session = Depends(get_db),
     _: None = Depends(require_api_key),
 ):
@@ -398,7 +403,31 @@ def list_events(
     if event_type:
         query = query.where(Event.event_type == event_type)
         count_query = count_query.where(Event.event_type == event_type)
-    items = db.scalars(query.order_by(Event.created_at.desc(), Event.id).limit(limit).offset(offset)).all()
+    if q and q.strip():
+        escaped = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        predicate = or_(
+            Event.event_type.ilike(pattern, escape="\\"),
+            Event.request_id.ilike(pattern, escape="\\"),
+            cast(Event.id, String).ilike(pattern, escape="\\"),
+        )
+        query = query.where(predicate)
+        count_query = count_query.where(predicate)
+    if created_after is not None:
+        query = query.where(Event.created_at >= created_after)
+        count_query = count_query.where(Event.created_at >= created_after)
+    if created_before is not None:
+        query = query.where(Event.created_at <= created_before)
+        count_query = count_query.where(Event.created_at <= created_before)
+
+    if sort == "oldest":
+        ordering = (Event.created_at.asc(), Event.id.asc())
+    elif sort == "attempts_desc":
+        ordering = (Event.attempts.desc(), Event.created_at.desc(), Event.id.desc())
+    else:
+        ordering = (Event.created_at.desc(), Event.id.desc())
+
+    items = db.scalars(query.order_by(*ordering).limit(limit).offset(offset)).all()
     return EventPage(
         items=[
             EventResponse(
@@ -501,3 +530,11 @@ def test_webhook(payload: dict[str, Any]):
     if not test_webhook_enabled():
         raise HTTPException(status_code=404, detail="Not Found")
     return {"received": True, "message": "Webhook successfully delivered"}
+
+
+app.include_router(
+    create_console_router(
+        auth_dependency=require_api_key,
+        test_webhook_flag=test_webhook_enabled,
+    )
+)
