@@ -306,11 +306,12 @@ response header and a body like:
 #### Idempotent retry
 
 `Idempotency-Key` is optional. When you send one (1-255 letters, digits,
-`.`, `_`, `:` or `-`), repeating the request with the same key does not
-create a second event: the API returns `200 OK` with the original event,
-including its original `id` and `request_id`, even if the repeated body
-differs. Use a stable key per logical event so client retries are safe. A
-malformed key is rejected with `422` and:
+`.`, `_`, `:` or `-`), repeating the request with the same key and an
+equivalent `event_type` and JSON `payload` (object key ordering is ignored)
+returns `200 OK` with the original event, including its original `id` and
+`request_id`. Reusing the same key with a different `event_type` or `payload`
+returns `409 Conflict` without modifying the stored event or echoing payload
+contents. A malformed key is rejected with `422` and:
 
 ```json
 {
@@ -629,7 +630,7 @@ All labels are strictly bounded. Event IDs, request IDs, destination URLs, paylo
 
 | Metric | Type | Unit | Labels | Description |
 |---|---|---|---|---|
-| `relaygrid_events_ingested_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `rejected`, `error`) | Event ingestion requests by outcome |
+| `relaygrid_events_ingested_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `conflict`, `rejected`, `error`) | Event ingestion requests by outcome |
 | `relaygrid_events_replayed_total` | Counter | events | `outcome` (`accepted`, `not_found`) | Event replay requests by outcome |
 | `relaygrid_http_requests_total` | Counter | requests | `method`, `route`, `status_code` | Total API HTTP requests using FastAPI route templates (`unmatched` for unknown paths) |
 | `relaygrid_http_request_duration_seconds` | Histogram | seconds | `method`, `route` | API HTTP request latency |

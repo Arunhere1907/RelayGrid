@@ -220,6 +220,17 @@ def request_id_for(request: Request) -> str:
     return incoming if re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", incoming) else str(uuid4())
 
 
+def canonical_payload(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
+    return (
+        existing.event_type == event_data.event_type
+        and canonical_payload(existing.payload) == canonical_payload(event_data.payload)
+    )
+
+
 def save_event(db: Session, event: Event, replay_of: Event | None = None) -> None:
     """Store the event with the trace that its deliveries will continue."""
     links = telemetry.links(replay_of.traceparent) if replay_of else []
@@ -295,6 +306,12 @@ def create_event(
     if idempotency_key:
         existing = db.scalar(select(Event).where(Event.idempotency_key == idempotency_key))
         if existing:
+            if not idempotent_event_matches(existing, event_data):
+                record_ingestion("conflict")
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency key already used with a different event payload",
+                )
             response.status_code = 200
             record_ingestion("duplicate")
             return schema(existing)
@@ -312,6 +329,12 @@ def create_event(
         if idempotency_key:
             existing = db.scalar(select(Event).where(Event.idempotency_key == idempotency_key))
             if existing:
+                if not idempotent_event_matches(existing, event_data):
+                    record_ingestion("conflict")
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Idempotency key already used with a different event payload",
+                    ) from None
                 response.status_code = 200
                 record_ingestion("duplicate")
                 return schema(existing)
