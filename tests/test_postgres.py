@@ -178,3 +178,20 @@ def test_two_requests_with_one_idempotency_key_store_one_event(postgres):
     assert sorted((first_code, second_code)) == [200, 202]
     with postgres() as db:
         assert db.scalar(select(func.count()).select_from(Event)) == 1
+
+
+def test_postgres_engine_applies_configured_timeouts(postgres_url, monkeypatch):
+    from app.db.database import build_engine_connect_args
+
+    monkeypatch.setenv("DB_CONNECT_TIMEOUT_SECONDS", "5")
+    monkeypatch.setenv("DB_STATEMENT_TIMEOUT_MS", "12000")
+    monkeypatch.setenv("DB_LOCK_TIMEOUT_MS", "2000")
+
+    args = build_engine_connect_args(postgres_url.render_as_string(hide_password=False))
+    engine = create_engine(postgres_url, connect_args=args)
+    try:
+        with engine.connect() as conn:
+            assert conn.execute(text("SHOW statement_timeout")).scalar_one() == "12s"
+            assert conn.execute(text("SHOW lock_timeout")).scalar_one() == "2s"
+    finally:
+        engine.dispose()
