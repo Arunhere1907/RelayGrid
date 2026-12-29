@@ -108,7 +108,10 @@ async function request<T>(
     if (error instanceof DOMException && error.name === "AbortError") {
       throw error;
     }
-    throw new ApiError(0, `Unable to reach RelayGrid API at ${baseUrl}`);
+    throw new ApiError(
+      0,
+      `Unable to reach RelayGrid API at ${baseUrl}. Ensure the API is running on that port (uvicorn app.receiver.main:app --port 8001 or docker compose up -d) and allows this origin in RELAYGRID_CORS_ORIGINS.`,
+    );
   }
 
   const requestId = response.headers.get("X-Request-ID") ?? undefined;
@@ -125,8 +128,10 @@ async function request<T>(
   if (!response.ok) {
     const fallback =
       response.status === 401
-        ? "Authentication required. Configure your session API key in Settings."
-        : `RelayGrid API returned HTTP ${response.status}`;
+        ? "Authentication required. Configure your in-memory API key in Settings or enable RELAYGRID_AUTH_DISABLED=true for local development."
+        : response.status === 503
+          ? "RelayGrid API is reachable, but the database or schema is not ready. Run python -m app.db.migrate and verify PostgreSQL."
+          : `RelayGrid API returned HTTP ${response.status}`;
     throw new ApiError(response.status, parseErrorDetail(parsed, fallback), requestId);
   }
 

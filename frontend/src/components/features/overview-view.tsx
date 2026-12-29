@@ -124,9 +124,18 @@ export function OverviewView() {
           title="Unable to reach RelayGrid API"
           detail={error}
           action={
-            <Link href="/settings" className="btn btn-secondary btn-sm">
-              Check Settings
-            </Link>
+            <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setReload((v) => v + 1)}
+              >
+                <RefreshCw size={12} /> Retry
+              </button>
+              <Link href="/settings" className="btn btn-secondary btn-sm">
+                Settings
+              </Link>
+            </div>
           }
         />
       )}
