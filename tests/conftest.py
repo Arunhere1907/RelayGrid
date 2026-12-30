@@ -8,6 +8,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+os.environ.setdefault("DATABASE_URL", "sqlite://")
+
 from app.db import migrate as migrations
 from app.db.database import Base
 from app.receiver import main as receiver
@@ -79,6 +81,7 @@ def client(database, monkeypatch):
             yield db
 
     monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
+    monkeypatch.setenv("RELAYGRID_AUTH_DISABLED", "true")
     monkeypatch.setitem(receiver.app.dependency_overrides, receiver.get_db, get_test_db)
     with TestClient(receiver.app) as test_client:
         yield test_client

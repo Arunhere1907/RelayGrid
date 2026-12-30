@@ -218,11 +218,84 @@ def test_replay_creates_a_new_event(database):
         assert page.total == 2
 
 
-def test_configured_api_key_is_required(monkeypatch):
-    monkeypatch.setenv("RELAYGRID_API_KEY", "test-key")
-    with pytest.raises(HTTPException) as missing:
-        import asyncio
+def test_configured_api_key_is_required(client, monkeypatch):
+    created = client.post("/v1/events", json={"event_type": "auth.test", "payload": {"ok": True}})
+    assert created.status_code == 202
+    event_id = created.json()["id"]
 
-        asyncio.run(receiver.require_api_key(None))
-    assert missing.value.status_code == 401
-    asyncio.run(receiver.require_api_key("test-key"))
+    monkeypatch.setenv("RELAYGRID_API_KEY", "test-key")
+    monkeypatch.delenv("RELAYGRID_AUTH_DISABLED", raising=False)
+
+    endpoints = [
+        ("POST", "/v1/events", {"json": {"event_type": "auth.test", "payload": {}}}),
+        ("GET", "/v1/events", {}),
+        ("GET", f"/v1/events/{event_id}", {}),
+        ("GET", f"/v1/events/{event_id}/attempts", {}),
+        ("POST", f"/v1/events/{event_id}/replay", {}),
+    ]
+    for method, path, kwargs in endpoints:
+        for label, key in [("missing", None), ("empty", ""), ("wrong", "wrong-key")]:
+            headers = {"X-Request-ID": f"auth-{label}"}
+            if key is not None:
+                headers["X-API-Key"] = key
+            response = client.request(method, path, headers=headers, **kwargs)
+            assert response.status_code == 401, (method, path, label)
+            assert response.headers["X-Request-ID"] == f"auth-{label}"
+            assert "test-key" not in response.text
+
+    # Starlette decodes headers as latin-1; passing raw non-ASCII bytes must return 401, not 500.
+    non_ascii = client.get(
+        "/v1/events",
+        headers=[(b"x-api-key", "é".encode("utf-8")), (b"x-request-id", b"auth-non-ascii")],
+    )
+    assert non_ascii.status_code == 401
+    assert non_ascii.headers["X-Request-ID"] == "auth-non-ascii"
+
+    authorized = client.get("/v1/events", headers={"X-API-Key": "test-key"})
+    assert authorized.status_code == 200
+    assert client.get("/health").status_code == 200
+    assert client.get("/ready").status_code == 200
+
+
+def test_auth_fails_closed_when_unconfigured_or_blank(client, monkeypatch):
+    monkeypatch.delenv("RELAYGRID_AUTH_DISABLED", raising=False)
+
+    monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="RELAYGRID_API_KEY"):
+        receiver.validate_auth_config()
+    response = client.get("/v1/events", headers={"X-Request-ID": "unconfigured-auth"})
+    assert response.status_code == 401
+    assert response.headers["X-Request-ID"] == "unconfigured-auth"
+
+    monkeypatch.setenv("RELAYGRID_API_KEY", "")
+    with pytest.raises(RuntimeError, match="empty or whitespace"):
+        receiver.validate_auth_config()
+    assert client.get("/v1/events").status_code == 401
+
+    monkeypatch.setenv("RELAYGRID_API_KEY", "   ")
+    monkeypatch.setenv("RELAYGRID_AUTH_DISABLED", "true")
+    with pytest.raises(RuntimeError, match="empty or whitespace"):
+        receiver.validate_auth_config()
+    assert client.get("/v1/events").status_code == 401
+
+    monkeypatch.setenv("RELAYGRID_API_KEY", "")
+    monkeypatch.setenv("RELAYGRID_AUTH_DISABLED", "true")
+    receiver.validate_auth_config()
+    assert client.get("/v1/events").status_code == 200
+
+    monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
+    receiver.validate_auth_config()
+    assert client.get("/v1/events").status_code == 200
+
+
+def test_test_webhook_route_is_gated_by_env_flag(client, monkeypatch):
+    monkeypatch.delenv("ENABLE_TEST_WEBHOOK", raising=False)
+    assert client.post("/webhooks/test", json={"hello": "world"}).status_code == 404
+
+    monkeypatch.setenv("ENABLE_TEST_WEBHOOK", "false")
+    assert client.post("/webhooks/test", json={"hello": "world"}).status_code == 404
+
+    monkeypatch.setenv("ENABLE_TEST_WEBHOOK", "true")
+    enabled = client.post("/webhooks/test", json={"hello": "world"})
+    assert enabled.status_code == 200
+    assert enabled.json()["received"] is True

@@ -2,12 +2,12 @@ import os
 
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Histogram, generate_latest
 
-DISABLED_VALUES = {"0", "false", "no", "off"}
+from app.settings import parse_bool_str
 
 
 def metrics_enabled() -> bool:
     """Return whether Prometheus metrics collection and exposition are enabled."""
-    return os.getenv("METRICS_ENABLED", "true").strip().lower() not in DISABLED_VALUES
+    return parse_bool_str(os.getenv("METRICS_ENABLED"), name="METRICS_ENABLED", default=True)
 
 
 EVENTS_INGESTED_TOTAL = Counter(
@@ -52,6 +52,11 @@ DELIVERY_DURATION_SECONDS = Histogram(
     "Outbound webhook delivery attempt duration in seconds.",
     labelnames=("outcome",),
     buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
+)
+
+EVENTS_EXHAUSTED_TOTAL = Counter(
+    "relaygrid_events_exhausted_total",
+    "Total number of events marked failed after exhausting delivery attempts during lease recovery.",
 )
 
 WORKER_DELIVERY_ERRORS_TOTAL = Counter(
