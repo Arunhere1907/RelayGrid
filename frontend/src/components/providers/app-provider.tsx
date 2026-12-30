@@ -48,7 +48,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [commandOpen, setCommandOpen] = useState(false);
   const [sendEventOpen, setSendEventOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [apiBaseUrl, setApiBaseUrlState] = useState("http://localhost:8001");
+  const [apiBaseUrl, setApiBaseUrlState] = useState("");
   const [apiStatus, setApiStatus] = useState<"checking" | "healthy" | "offline">("checking");
   const [apiVersion, setApiVersion] = useState(0);
 
@@ -70,6 +70,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const controller = new AbortController();
     let mounted = true;
     const base = getApiBaseUrl();
+
+    if (!base) {
+      const timer = window.setTimeout(() => {
+        if (!mounted) return;
+        setApiBaseUrlState("");
+        setApiStatus("offline");
+      }, 0);
+      return () => {
+        mounted = false;
+        window.clearTimeout(timer);
+      };
+    }
 
     fetch(`${base}/health`, { signal: controller.signal })
       .then((res) => {

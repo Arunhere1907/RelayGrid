@@ -143,7 +143,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
                 </span>
               </div>
               <p className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {apiBaseUrl}
+                {apiBaseUrl || "API URL not configured"}
               </p>
             </div>
           )}

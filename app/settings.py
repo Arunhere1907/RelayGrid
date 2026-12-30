@@ -175,6 +175,15 @@ def _parse_cors_origins(
     return tuple(origin.strip() for origin in source.split(",") if origin.strip())
 
 
+def normalize_database_url(url: str) -> str:
+    """Normalize PaaS postgres:// and postgresql:// URLs to use psycopg v3."""
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
 def _parse_database_settings(env: Mapping[str, str]) -> DatabaseSettings:
     raw_url = (env.get("DATABASE_URL") or "").strip()
     if "DATABASE_PORT" in env:
@@ -183,7 +192,7 @@ def _parse_database_settings(env: Mapping[str, str]) -> DatabaseSettings:
         port = 5432
 
     if raw_url:
-        url = raw_url
+        url = normalize_database_url(raw_url)
     else:
         host = (env.get("DATABASE_HOST") or "").strip()
         password = env.get("DATABASE_PASSWORD")

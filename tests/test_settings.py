@@ -230,3 +230,26 @@ def test_load_settings_with_explicit_env_is_isolated_from_os_environ(monkeypatch
     settings = load_settings(env=_base_env())
     assert settings.worker.batch_size == 10
     assert settings.api.api_key is None
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        (
+            "postgres://relaygrid:secret@db.internal:5432/relaygrid",
+            "postgresql+psycopg://relaygrid:secret@db.internal:5432/relaygrid",
+        ),
+        (
+            "postgresql://relaygrid:secret@db.internal:5432/relaygrid?sslmode=require",
+            "postgresql+psycopg://relaygrid:secret@db.internal:5432/relaygrid?sslmode=require",
+        ),
+        (
+            "postgresql+psycopg://relaygrid:secret@db.internal:5432/relaygrid",
+            "postgresql+psycopg://relaygrid:secret@db.internal:5432/relaygrid",
+        ),
+        ("sqlite:///./local.db", "sqlite:///./local.db"),
+    ],
+)
+def test_normalize_database_url_for_paas_providers(raw_url, expected):
+    settings = load_settings(env={"DATABASE_URL": raw_url})
+    assert settings.database.url == expected
