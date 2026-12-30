@@ -1,6 +1,6 @@
 import os
 
-from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Gauge, Histogram, generate_latest
 
 from app.settings import parse_bool_str
 
@@ -63,6 +63,28 @@ WORKER_DELIVERY_ERRORS_TOTAL = Counter(
     "relaygrid_worker_delivery_errors_total",
     "Total number of unexpected errors while processing worker delivery tasks.",
 )
+
+QUEUE_EVENTS = Gauge(
+    "relaygrid_queue_events",
+    "Current number of events in each active or failed delivery queue state.",
+    labelnames=("status",),
+)
+
+QUEUE_OLDEST_DUE_AGE_SECONDS = Gauge(
+    "relaygrid_queue_oldest_due_age_seconds",
+    "Age of the oldest due event in each scheduled queue state; zero when empty.",
+    labelnames=("status",),
+)
+
+EXPIRED_LEASES_COUNT = Gauge(
+    "relaygrid_expired_leases_count",
+    "Current processing events whose worker lease has expired.",
+)
+
+QUEUE_STATUSES = ("pending", "retry_scheduled", "processing", "failed")
+for _status in QUEUE_STATUSES:
+    QUEUE_EVENTS.labels(status=_status)
+    QUEUE_OLDEST_DUE_AGE_SECONDS.labels(status=_status)
 
 
 def render_metrics() -> tuple[bytes, str]:

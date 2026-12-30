@@ -274,8 +274,6 @@ def test_ready_returns_503_when_delivery_attempts_table_missing(postgres, monkey
         receiver.app.dependency_overrides.pop(receiver.get_db, None)
 
 
-
-
 def test_postgres_engine_applies_configured_timeouts(postgres_url, monkeypatch):
     from app.db.database import build_engine_connect_args
 
@@ -291,6 +289,7 @@ def test_postgres_engine_applies_configured_timeouts(postgres_url, monkeypatch):
             assert conn.execute(text("SHOW lock_timeout")).scalar_one() == "2s"
     finally:
         engine.dispose()
+
 
 def test_concurrent_same_idempotency_key_with_conflicting_payloads_returns_409(postgres):
     from fastapi import HTTPException
