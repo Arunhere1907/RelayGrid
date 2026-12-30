@@ -561,7 +561,9 @@ Exactly-once HTTP delivery is not guaranteed.
 
 Worker claims use PostgreSQL row locks and a processing lease. Retryable network
 failures and HTTP `408`, `425`, `429`, and `5xx` responses use exponential
-backoff with jitter. Other non-`2xx` responses are treated as permanent
+backoff with jitter, honoring valid upstream `Retry-After` headers (delay-seconds
+or HTTP-date, capped by `RETRY_AFTER_MAX_SECONDS`, default `86400`s) when later
+than the computed backoff. Other non-`2xx` responses are treated as permanent
 failures. A worker crash after the receiver accepted an HTTP request but before
 RelayGrid committed the result can cause a duplicate attempt.
 

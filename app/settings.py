@@ -54,6 +54,7 @@ class WorkerSettings:
     poll_interval_seconds: float = 2.0
     retry_backoff_base_seconds: float = 2.0
     retry_backoff_max_seconds: float = 300.0
+    retry_after_max_seconds: float = 86_400.0
     metrics_host: str = "127.0.0.1"
     metrics_port: int = 9000
 
@@ -248,6 +249,9 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
         poll_interval_seconds=_parse_float(env, "WORKER_POLL_INTERVAL", 2.0, min_value=0.1),
         retry_backoff_base_seconds=retry_base,
         retry_backoff_max_seconds=retry_max,
+        retry_after_max_seconds=_parse_float(
+            env, "RETRY_AFTER_MAX_SECONDS", 86_400.0, min_value=0.0
+        ),
         metrics_host=_parse_non_empty_str(env, "WORKER_METRICS_HOST", "127.0.0.1"),
         metrics_port=_parse_int(env, "WORKER_METRICS_PORT", 9000, min_value=0, max_value=65535),
     )
