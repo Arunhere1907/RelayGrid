@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app import telemetry
+from app.delivery.errors import DeliveryErrorCode
 from app.db.database import get_db
 from app.db.models import DeliveryAttempt, Event
 from app.metrics import metrics_enabled
@@ -52,6 +53,7 @@ class ConsoleAttemptItem(BaseModel):
     completed_at: datetime | None
     response_status: int | None
     error: str | None
+    error_code: DeliveryErrorCode | None
     duration_ms: int | None
     next_retry_at: datetime | None
 
@@ -181,6 +183,7 @@ def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
                     completed_at=attempt.completed_at,
                     response_status=attempt.response_status,
                     error=attempt.error,
+                    error_code=attempt.error_code,
                     duration_ms=attempt.duration_ms,
                     next_retry_at=attempt.next_retry_at,
                 )

@@ -73,7 +73,11 @@ def test_migration_can_run_again(postgres, migrate):
     with postgres() as db:
         assert set(db.scalars(select(Event.id))) == ids
         versions = db.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+        assert versions == [
+            "0001_durable_delivery.sql",
+            "0002_trace_context.sql",
+            "0003_delivery_error_codes.sql",
+        ]
 
 
 def test_migration_runs_non_idempotent_file_only_once(postgres, migrate, tmp_path):
@@ -88,7 +92,53 @@ def test_migration_runs_non_idempotent_file_only_once(postgres, migrate, tmp_pat
     assert migrate(migration_dir=tmp_path) == []
 
 
-def test_migration_adopts_existing_schema_without_reapplying(postgres_url, migrate):
+def test_error_code_migration_preserves_legacy_events_and_attempts(postgres_url, migrate, tmp_path):
+    from pathlib import Path
+    from shutil import copyfile
+
+    repository_migrations = Path(__file__).resolve().parents[1] / "migrations"
+    baseline_dir = tmp_path / "baseline"
+    baseline_dir.mkdir()
+    for name in ("0001_durable_delivery.sql", "0002_trace_context.sql"):
+        copyfile(repository_migrations / name, baseline_dir / name)
+    assert migrate(migration_dir=baseline_dir) == [
+        "0001_durable_delivery.sql",
+        "0002_trace_context.sql",
+    ]
+
+    event_id, attempt_id = uuid4(), uuid4()
+    engine = create_engine(postgres_url)
+    with engine.begin() as connection:
+        connection.execute(
+            text("INSERT INTO events (id, event_type, payload) VALUES (:id, 'legacy', '{\"n\": 1}')"),
+            {"id": event_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO delivery_attempts (id, event_id, attempt_number, status, started_at) "
+                "VALUES (:id, :event_id, 1, 'failed', now())"
+            ),
+            {"id": attempt_id, "event_id": event_id},
+        )
+
+    error_code_dir = tmp_path / "error-code"
+    error_code_dir.mkdir()
+    copyfile(
+        repository_migrations / "0003_delivery_error_codes.sql",
+        error_code_dir / "0003_delivery_error_codes.sql",
+    )
+    assert migrate(migration_dir=error_code_dir) == ["0003_delivery_error_codes.sql"]
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT error_code FROM events WHERE id = :id"), {"id": event_id}
+        ).scalar_one() is None
+        assert connection.execute(
+            text("SELECT error_code FROM delivery_attempts WHERE id = :id"), {"id": attempt_id}
+        ).scalar_one() is None
+    engine.dispose()
+
+
+def test_migration_adopts_existing_schema_and_applies_pending_migration(postgres_url, migrate):
     # First install schema normally, then simulate a pre-tracking database by dropping schema_migrations.
     migrate()
     engine = create_engine(postgres_url)
@@ -99,11 +149,16 @@ def test_migration_adopts_existing_schema_without_reapplying(postgres_url, migra
             {"id": uuid4()},
         )
 
-    assert migrate() == []
+    assert migrate() == ["0003_delivery_error_codes.sql"]
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+        assert versions == [
+            "0001_durable_delivery.sql",
+            "0002_trace_context.sql",
+            "0003_delivery_error_codes.sql",
+        ]
         assert conn.execute(text("SELECT count(*) FROM events WHERE event_type = 'keep.me'")).scalar_one() == 1
+        assert conn.execute(text("SELECT error_code FROM events WHERE event_type = 'keep.me'")).scalar_one() is None
     engine.dispose()
 
 
@@ -161,6 +216,10 @@ def test_migration_keeps_events_of_the_original_table(postgres_url, migrate, mon
 
     monkeypatch.setattr(worker, "SessionLocal", sessionmaker(bind=engine))
     assert {event_id for event_id, _ in worker.claim_events()} == {waiting, stuck}
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT error_code FROM events WHERE id = :event_id"), {"event_id": waiting}
+        ).scalar_one() is None
     engine.dispose()
 
 

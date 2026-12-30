@@ -36,7 +36,9 @@ def test_claim_and_successful_delivery_are_recorded(database, monkeypatch):
         assert event.status == "delivered"
         assert event.attempts == 1
         assert event.delivered_at is not None
+        assert event.error_code is None
         assert attempt.status == "delivered"
+        assert attempt.error_code is None
         assert attempt.response_status == 204
         assert attempt.duration_ms is not None
 
@@ -57,6 +59,8 @@ def test_transient_failure_schedules_jittered_retry(database, monkeypatch):
         assert event.next_attempt_at is not None
         assert attempt.status == "retry_scheduled"
         assert attempt.response_status == 503
+        assert attempt.error_code == "http_5xx_server"
+        assert event.error_code == "http_5xx_server"
         assert attempt.next_retry_at == event.next_attempt_at
     assert worker.retry_delay(1, Random(4)) >= worker.BACKOFF_BASE * 0.5
 
@@ -73,6 +77,8 @@ def test_permanent_failure_dead_letters_event(database, monkeypatch):
         attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
         assert attempt.status == "failed"
         assert attempt.response_status == 400
+        assert attempt.error_code == "http_4xx_client"
+        assert event.error_code == "http_4xx_client"
 
 
 def test_retryable_failure_at_attempt_limit_dead_letters_event(database, monkeypatch):
@@ -88,6 +94,8 @@ def test_retryable_failure_at_attempt_limit_dead_letters_event(database, monkeyp
         attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
         assert attempt.status == "failed"
         assert attempt.response_status == 503
+        assert attempt.error_code == "http_5xx_server"
+        assert event.error_code == "max_attempts_exhausted"
 
 
 def test_expired_worker_lease_is_reclaimed_with_attempt_history(database, monkeypatch):
@@ -109,6 +117,8 @@ def test_expired_worker_lease_is_reclaimed_with_attempt_history(database, monkey
         attempts = db.scalars(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id).order_by(DeliveryAttempt.attempt_number)).all()
         event = db.get(Event, event_id)
         assert [attempt.status for attempt in attempts] == ["interrupted", "processing"]
+        assert [attempt.error_code for attempt in attempts] == ["lease_expired", None]
+        assert event.error_code == "lease_expired"
         assert event.attempts == 2
         assert event.status == "processing"
 
@@ -128,6 +138,7 @@ def test_exhausted_event_after_worker_crash_becomes_failed(database, monkeypatch
     with database() as db:
         event = db.get(Event, event_id)
         assert event.status == "failed"
+        assert event.error_code == "max_attempts_exhausted"
         assert event.processing_started_at is None
         assert event.next_attempt_at is None
 
@@ -155,6 +166,7 @@ def test_reclaim_interrupts_all_stale_processing_attempts(database, monkeypatch)
             .order_by(DeliveryAttempt.attempt_number)
         ).all()
         assert [attempt.status for attempt in attempts] == ["interrupted", "interrupted", "processing"]
+        assert [attempt.error_code for attempt in attempts] == ["lease_expired", "lease_expired", None]
 
 
 def test_retry_scheduled_event_is_claimed_when_due(database, monkeypatch):
@@ -182,6 +194,8 @@ def test_connection_error_is_recorded_as_retryable(database, monkeypatch):
         attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
         assert event.status == "retry_scheduled"
         assert "ConnectError" in attempt.error
+        assert attempt.error_code == "connect_error"
+        assert event.error_code == "connect_error"
 
 
 class TrackingStream(httpx.SyncByteStream):
