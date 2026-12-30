@@ -24,6 +24,10 @@ from app.metrics import (
     DELIVERY_ATTEMPTS_TOTAL,
     DELIVERY_DURATION_SECONDS,
     EVENTS_EXHAUSTED_TOTAL,
+    EXPIRED_LEASES_COUNT,
+    QUEUE_EVENTS,
+    QUEUE_OLDEST_DUE_AGE_SECONDS,
+    QUEUE_STATUSES,
     WORKER_EVENTS_CLAIMED_TOTAL,
     WORKER_DELIVERY_ERRORS_TOTAL,
     metrics_enabled,
@@ -47,6 +51,7 @@ BACKOFF_BASE = _worker_settings.retry_backoff_base_seconds
 BACKOFF_MAX = _worker_settings.retry_backoff_max_seconds
 WORKER_METRICS_HOST = _worker_settings.metrics_host
 WORKER_METRICS_PORT = _worker_settings.metrics_port
+QUEUE_METRICS_REFRESH_SECONDS = _worker_settings.queue_metrics_refresh_seconds
 RETRY_AFTER_MAX_SECONDS = _worker_settings.retry_after_max_seconds
 
 class JsonFormatter(logging.Formatter):
@@ -82,6 +87,8 @@ logging_handler.setFormatter(JsonFormatter())
 logging.basicConfig(level=_settings.log_level, handlers=[logging_handler])
 logger = logging.getLogger("relaygrid.worker")
 stopping = threading.Event()
+_queue_metrics_refresh_lock = threading.Lock()
+_queue_metrics_last_refresh: float | None = None
 
 
 def aware_utc(value: datetime) -> datetime:
@@ -98,6 +105,66 @@ def _db_now(db) -> datetime:
 def retry_delay(attempt_number: int, rng: random.Random | None = None) -> float:
     upper = min(BACKOFF_MAX, BACKOFF_BASE * (2 ** max(0, attempt_number - 1)))
     return (rng or random).uniform(upper * 0.5, upper)
+
+
+def refresh_queue_metrics(*, force: bool = False) -> bool:
+    """Refresh cached queue gauges at most once per configured interval.
+
+    Returns whether a database refresh was attempted. Errors preserve the last
+    successful gauge values and are intentionally logged without DB exception text.
+    """
+    global _queue_metrics_last_refresh
+    with _queue_metrics_refresh_lock:
+        now_monotonic = time.monotonic()
+        if (
+            not force
+            and _queue_metrics_last_refresh is not None
+            and now_monotonic - _queue_metrics_last_refresh < QUEUE_METRICS_REFRESH_SECONDS
+        ):
+            return False
+        # Rate limit failed refreshes too, so a broken DB cannot be hammered every poll.
+        _queue_metrics_last_refresh = now_monotonic
+        try:
+            with SessionLocal() as db, db.begin():
+                now = _db_now(db)
+                counts = dict(
+                    db.execute(
+                        select(Event.status, func.count())
+                        .where(Event.status.in_(QUEUE_STATUSES))
+                        .group_by(Event.status)
+                    ).all()
+                )
+                due_filter = Event.status.in_(("pending", "retry_scheduled")) & or_(
+                    Event.next_attempt_at.is_(None), Event.next_attempt_at <= now
+                )
+                oldest_by_status = dict(
+                    db.execute(
+                        select(Event.status, func.min(Event.created_at))
+                        .where(due_filter)
+                        .group_by(Event.status)
+                    ).all()
+                )
+                lease_cutoff = now - timedelta(seconds=PROCESSING_LEASE)
+                expired_leases = db.scalar(
+                    select(func.count()).where(
+                        Event.status == "processing", Event.processing_started_at <= lease_cutoff
+                    )
+                ) or 0
+
+            for status in QUEUE_STATUSES:
+                QUEUE_EVENTS.labels(status=status).set(counts.get(status, 0))
+                oldest = oldest_by_status.get(status)
+                age_seconds = (
+                    max(0.0, (now - aware_utc(oldest)).total_seconds()) if oldest is not None else 0.0
+                )
+                QUEUE_OLDEST_DUE_AGE_SECONDS.labels(status=status).set(age_seconds)
+            EXPIRED_LEASES_COUNT.set(expired_leases)
+        except Exception as exc:
+            logger.warning(
+                "queue_metrics_refresh_failed",
+                extra={"error": type(exc).__name__},
+            )
+        return True
 
 
 def parse_retry_after(header_value: str | None, now: datetime) -> datetime | None:
@@ -367,6 +434,8 @@ def run_worker() -> None:
             telemetry.instrument_client(client)
             with ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="relaygrid-delivery") as pool:
                 while not stopping.is_set():
+                    if metrics_enabled():
+                        refresh_queue_metrics()
                     claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
                     futures = [pool.submit(deliver_event, event_id, attempt_id, client) for event_id, attempt_id in claimed]
                     for future in as_completed(futures):

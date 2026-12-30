@@ -1,5 +1,6 @@
 import http.client
 import socket
+import logging
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -15,6 +16,93 @@ from app.worker import main as worker
 def sample_value(name: str, labels: dict[str, str] | None = None) -> float:
     value = REGISTRY.get_sample_value(name, labels or {})
     return 0.0 if value is None else float(value)
+
+
+def test_queue_metrics_refresh_tracks_due_states_and_expired_leases(database, monkeypatch):
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    monkeypatch.setattr(worker, "PROCESSING_LEASE", 30)
+    now = datetime.now(timezone.utc)
+    with database() as db:
+        pending = Event(
+            event_type="test.pending", payload={}, created_at=now - timedelta(seconds=20)
+        )
+        due_retry = Event(
+            event_type="test.retry.due",
+            payload={},
+            status="retry_scheduled",
+            created_at=now - timedelta(seconds=40),
+            next_attempt_at=now - timedelta(seconds=1),
+        )
+        future_retry = Event(
+            event_type="test.retry.future",
+            payload={},
+            status="retry_scheduled",
+            created_at=now - timedelta(seconds=60),
+            next_attempt_at=now + timedelta(seconds=60),
+        )
+        fresh_processing = Event(
+            event_type="test.processing.fresh",
+            payload={},
+            status="processing",
+            processing_started_at=now - timedelta(seconds=5),
+        )
+        expired_processing = Event(
+            event_type="test.processing.expired",
+            payload={},
+            status="processing",
+            processing_started_at=now - timedelta(seconds=60),
+        )
+        failed = Event(event_type="test.failed", payload={}, status="failed")
+        db.add_all([pending, due_retry, future_retry, fresh_processing, expired_processing, failed])
+        db.commit()
+
+    assert worker.refresh_queue_metrics(force=True)
+    assert sample_value("relaygrid_queue_events", {"status": "pending"}) == 1
+    assert sample_value("relaygrid_queue_events", {"status": "retry_scheduled"}) == 2
+    assert sample_value("relaygrid_queue_events", {"status": "processing"}) == 2
+    assert sample_value("relaygrid_queue_events", {"status": "failed"}) == 1
+    assert sample_value("relaygrid_queue_oldest_due_age_seconds", {"status": "pending"}) >= 19
+    assert sample_value("relaygrid_queue_oldest_due_age_seconds", {"status": "retry_scheduled"}) >= 39
+    assert sample_value("relaygrid_queue_oldest_due_age_seconds", {"status": "processing"}) == 0
+    assert sample_value("relaygrid_queue_oldest_due_age_seconds", {"status": "failed"}) == 0
+    assert sample_value("relaygrid_expired_leases_count") == 1
+
+
+def test_queue_metrics_refresh_is_cached_for_configured_interval(database, monkeypatch):
+    monkeypatch.setattr(worker, "QUEUE_METRICS_REFRESH_SECONDS", 60)
+    monkeypatch.setattr(worker, "_queue_metrics_last_refresh", None)
+    assert worker.refresh_queue_metrics()
+    assert not worker.refresh_queue_metrics()
+
+
+def test_queue_metrics_set_empty_states_to_zero(database, monkeypatch):
+    monkeypatch.setattr(worker, "_queue_metrics_last_refresh", None)
+    assert worker.refresh_queue_metrics(force=True)
+
+    for status in ("pending", "retry_scheduled", "processing", "failed"):
+        assert sample_value("relaygrid_queue_events", {"status": status}) == 0
+        assert sample_value("relaygrid_queue_oldest_due_age_seconds", {"status": status}) == 0
+    assert sample_value("relaygrid_expired_leases_count") == 0
+
+
+def test_queue_metrics_database_error_preserves_values_and_worker_health(monkeypatch, caplog):
+    before = sample_value("relaygrid_queue_events", {"status": "pending"})
+
+    class BrokenSession:
+        def __enter__(self):
+            raise RuntimeError("database connection includes secret details")
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(worker, "SessionLocal", BrokenSession)
+    with caplog.at_level(logging.WARNING, logger="relaygrid.worker"):
+        assert worker.refresh_queue_metrics(force=True)
+
+    assert sample_value("relaygrid_queue_events", {"status": "pending"}) == before
+    assert "queue_metrics_refresh_failed" in caplog.text
+    assert "database connection includes secret details" not in caplog.text
+    assert getattr(caplog.records[-1], "error", None) == "RuntimeError"
 
 
 @pytest.fixture
