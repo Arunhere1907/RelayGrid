@@ -35,3 +35,18 @@ def test_invalid_event_type_length(event_type):
 def test_payload_is_required():
     with pytest.raises(ValidationError):
         EventCreate(event_type="payment.succeeded")
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_payload_rejects_non_finite_json_numbers(bad_value):
+    with pytest.raises(ValidationError, match="RFC 8259"):
+        EventCreate(event_type="metric.recorded", payload={"value": bad_value})
+
+
+def test_oversized_payload_raises_validation_error_not_http_exception(monkeypatch):
+    from app.receiver import main as receiver
+
+    monkeypatch.setattr(receiver, "MAX_EVENT_PAYLOAD_BYTES", 10)
+    with pytest.raises(ValidationError) as exc_info:
+        EventCreate(event_type="ok", payload={"x": "éa"})
+    assert exc_info.value.errors()[0]["type"] == "payload_too_large"

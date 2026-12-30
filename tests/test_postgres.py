@@ -253,6 +253,27 @@ def test_two_requests_with_one_idempotency_key_store_one_event(postgres):
         assert db.scalar(select(func.count()).select_from(Event)) == 1
 
 
+def test_ready_returns_503_when_delivery_attempts_table_missing(postgres, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
+    monkeypatch.setenv("RELAYGRID_AUTH_DISABLED", "true")
+    engine = postgres.kw["bind"]
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE delivery_attempts"))
+
+    def get_test_db():
+        with postgres() as db:
+            yield db
+
+    receiver.app.dependency_overrides[receiver.get_db] = get_test_db
+    try:
+        with TestClient(receiver.app) as client:
+            assert client.get("/ready").status_code == 503
+    finally:
+        receiver.app.dependency_overrides.pop(receiver.get_db, None)
+
+
 def test_postgres_engine_applies_configured_timeouts(postgres_url, monkeypatch):
     from app.db.database import build_engine_connect_args
 
