@@ -13,8 +13,13 @@ import type {
   TimeRange,
 } from "@/lib/types";
 
-export const DEFAULT_API_BASE_URL =
-  process.env.NEXT_PUBLIC_RELAYGRID_API_URL ?? "http://localhost:8001";
+const ENV_API_BASE_URL = process.env.NEXT_PUBLIC_RELAYGRID_API_URL?.trim() ?? "";
+
+function isLocalHostname(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+}
+
+export const DEFAULT_API_BASE_URL = ENV_API_BASE_URL;
 
 const STORAGE_BASE_URL_KEY = "relaygrid.api_base_url";
 let inMemoryApiKey = "";
@@ -28,6 +33,15 @@ function normalizeHttpBaseUrl(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function getDefaultApiBaseUrl(): string {
+  const configured = normalizeHttpBaseUrl(ENV_API_BASE_URL);
+  if (configured) return configured;
+  if (typeof window !== "undefined" && isLocalHostname(window.location.hostname)) {
+    return "http://localhost:8001";
+  }
+  return "";
 }
 
 export class ApiError extends Error {
@@ -45,7 +59,7 @@ export class ApiError extends Error {
 }
 
 export function getApiBaseUrl(): string {
-  const fallback = normalizeHttpBaseUrl(DEFAULT_API_BASE_URL) ?? "http://localhost:8001";
+  const fallback = getDefaultApiBaseUrl();
   if (typeof window === "undefined") return fallback;
   const stored = window.localStorage.getItem(STORAGE_BASE_URL_KEY);
   return (stored ? normalizeHttpBaseUrl(stored) : null) ?? fallback;
@@ -53,13 +67,17 @@ export function getApiBaseUrl(): string {
 
 export function setApiBaseUrl(url: string): void {
   if (typeof window === "undefined") return;
-  const fallback = normalizeHttpBaseUrl(DEFAULT_API_BASE_URL) ?? "http://localhost:8001";
+  const fallback = getDefaultApiBaseUrl();
   const clean = normalizeHttpBaseUrl(url);
   if (!clean || clean === fallback) {
     window.localStorage.removeItem(STORAGE_BASE_URL_KEY);
   } else {
     window.localStorage.setItem(STORAGE_BASE_URL_KEY, clean);
   }
+}
+
+export function isApiConfigured(): boolean {
+  return getApiBaseUrl().length > 0;
 }
 
 export function getSessionApiKey(): string {
@@ -90,6 +108,12 @@ async function request<T>(
   options: { includeAuth?: boolean; baseUrl?: string } = {},
 ): Promise<{ data: T; status: number; requestId?: string }> {
   const baseUrl = (options.baseUrl ?? getApiBaseUrl()).replace(/\/+$/, "");
+  if (!baseUrl) {
+    throw new ApiError(
+      0,
+      "Production API URL is not configured. Set NEXT_PUBLIC_RELAYGRID_API_URL in Vercel Environment Variables to your deployed HTTPS backend (see docs/deployment/production.md), or enter a backend URL in Settings.",
+    );
+  }
   const headers = new Headers(init.headers);
   if (init.body !== undefined && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");

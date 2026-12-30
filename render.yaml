@@ -1,0 +1,76 @@
+# Render Blueprint for RelayGrid production deployment (API + Worker + PostgreSQL 16).
+# Review service plans, region, and required manual env vars (sync: false) before applying.
+databases:
+  - name: relaygrid-db
+    databaseName: relaygrid
+    user: relaygrid
+    postgresMajorVersion: "16"
+    plan: basic-256mb
+
+services:
+  - type: web
+    name: relaygrid-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    # Apply versioned migrations with PostgreSQL advisory locking before traffic shifts.
+    preDeployCommand: python -m app.db.migrate
+    dockerCommand: uvicorn app.receiver.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers
+    healthCheckPath: /ready
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: relaygrid-db
+          property: connectionString
+      - key: RELAYGRID_API_KEY
+        generateValue: true
+      - key: RELAYGRID_AUTH_DISABLED
+        value: "false"
+      - key: ENABLE_TEST_WEBHOOK
+        value: "false"
+      - key: RELAYGRID_CORS_ORIGINS
+        value: https://relaygrid-frontend.vercel.app
+      - key: MAX_EVENT_PAYLOAD_BYTES
+        value: "1048576"
+      - key: METRICS_ENABLED
+        value: "true"
+      - key: LOG_LEVEL
+        value: INFO
+
+  - type: worker
+    name: relaygrid-worker
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    dockerCommand: python -m app.worker.main
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: relaygrid-db
+          property: connectionString
+      # Configure the real HTTPS webhook destination in the Render dashboard.
+      - key: DELIVERY_URL
+        sync: false
+      - key: DELIVERY_TIMEOUT_SECONDS
+        value: "10"
+      - key: PROCESSING_LEASE_SECONDS
+        value: "60"
+      - key: MAX_DELIVERY_ATTEMPTS
+        value: "5"
+      - key: WORKER_BATCH_SIZE
+        value: "10"
+      - key: WORKER_CONCURRENCY
+        value: "4"
+      - key: WORKER_POLL_INTERVAL
+        value: "2"
+      - key: RETRY_BACKOFF_BASE_SECONDS
+        value: "2"
+      - key: RETRY_BACKOFF_MAX_SECONDS
+        value: "300"
+      # Disable public metrics port on background workers unless scraped internally.
+      - key: WORKER_METRICS_PORT
+        value: "0"
+      - key: METRICS_ENABLED
+        value: "false"
+      - key: LOG_LEVEL
+        value: INFO
