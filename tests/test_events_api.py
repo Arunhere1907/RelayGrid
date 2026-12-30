@@ -74,17 +74,84 @@ def test_event_ingestion_lists_details_and_attempt_history(database):
 
 
 def test_idempotency_key_returns_existing_event(database):
-    body = receiver.EventCreate(event_type="order.created", payload={"id": "ord_1"})
+    body = receiver.EventCreate(event_type="order.created", payload={"id": "ord_1", "amount": 100})
+    reordered = receiver.EventCreate(event_type=" order.created ", payload={"amount": 100, "id": "ord_1"})
     with database() as db:
         first_response = Response()
         first = receiver.create_event(body, request(), first_response, "order-1", db, None)
         repeated_response = Response()
-        repeated = receiver.create_event(body, request(), repeated_response, "order-1", db, None)
+        repeated = receiver.create_event(reordered, request(), repeated_response, "order-1", db, None)
         route = next(route for route in receiver.app.routes if route.path == "/v1/events" and "POST" in route.methods)
         assert route.status_code == 202
         assert repeated_response.status_code == 200
         assert repeated.id == first.id
         assert receiver.list_events(limit=50, offset=0, status=None, event_type=None, db=db, _=None).total == 1
+
+
+def test_idempotency_key_conflict_returns_409_without_leaking_payload(client):
+    first = client.post(
+        "/v1/events",
+        headers={"Idempotency-Key": "order-conflict-1", "X-Request-ID": "req-first"},
+        json={"event_type": "order.created", "payload": {"secret": "original_secret", "flag": True}},
+    )
+    assert first.status_code == 202
+    original_id = first.json()["id"]
+
+    # Key order difference is equivalent and returns 200 with original ID.
+    same = client.post(
+        "/v1/events",
+        headers={"Idempotency-Key": "order-conflict-1"},
+        json={"event_type": "order.created", "payload": {"flag": True, "secret": "original_secret"}},
+    )
+    assert same.status_code == 200
+    assert same.json()["id"] == original_id
+
+    for bad_body in (
+        {"event_type": "order.updated", "payload": {"secret": "original_secret", "flag": True}},
+        {"event_type": "order.created", "payload": {"secret": "different_secret", "flag": True}},
+        {"event_type": "order.created", "payload": {"secret": "original_secret", "flag": 1}},
+    ):
+        conflict = client.post(
+            "/v1/events",
+            headers={"Idempotency-Key": "order-conflict-1", "X-Request-ID": "req-conflict"},
+            json=bad_body,
+        )
+        assert conflict.status_code == 409
+        assert conflict.headers["X-Request-ID"] == "req-conflict"
+        assert "original_secret" not in conflict.text
+        assert "different_secret" not in conflict.text
+
+    listed = client.get("/v1/events")
+    assert listed.json()["total"] == 1
+    assert listed.json()["items"][0]["id"] == original_id
+    assert listed.json()["items"][0]["payload"] == {"secret": "original_secret", "flag": True}
+
+
+def test_idempotency_conflict_on_integrity_error_race(database, monkeypatch):
+    original_body = receiver.EventCreate(event_type="order.created", payload={"id": "ord_1"})
+    conflicting_body = receiver.EventCreate(event_type="order.created", payload={"id": "ord_2"})
+    with database() as db:
+        first = receiver.create_event(original_body, request(), Response(), "race-key", db, None)
+
+        real_scalar = db.scalar
+        first_lookup_skipped = {"done": False}
+
+        def simulate_race(stmt, *args, **kwargs):
+            if not first_lookup_skipped["done"]:
+                first_lookup_skipped["done"] = True
+                return None
+            return real_scalar(stmt, *args, **kwargs)
+
+        monkeypatch.setattr(db, "scalar", simulate_race)
+        with pytest.raises(HTTPException) as exc:
+            receiver.create_event(conflicting_body, request(), Response(), "race-key", db, None)
+        assert exc.value.status_code == 409
+
+        first_lookup_skipped["done"] = False
+        match_resp = Response()
+        matched = receiver.create_event(original_body, request(), match_resp, "race-key", db, None)
+        assert match_resp.status_code == 200
+        assert matched.id == first.id
 
 
 def test_database_unique_key_rolls_back_duplicate_transaction(database):

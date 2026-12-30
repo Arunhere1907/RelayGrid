@@ -333,6 +333,34 @@ def test_two_requests_with_one_idempotency_key_store_one_event(postgres):
         assert db.scalar(select(func.count()).select_from(Event)) == 1
 
 
+def test_concurrent_same_idempotency_key_with_conflicting_payloads_returns_409(postgres):
+    from fastapi import HTTPException
+
+    both_looked = Barrier(2)
+    event.listen(postgres, "before_commit", lambda _session: both_looked.wait(10))
+    bodies = [
+        receiver.EventCreate(event_type="order.created", payload={"id": "ord_1"}),
+        receiver.EventCreate(event_type="order.created", payload={"id": "ord_2"}),
+    ]
+
+    def post(body):
+        response = Response(status_code=202)
+        request = Request({"type": "http", "method": "POST", "path": "/v1/events", "headers": []})
+        with postgres() as db:
+            try:
+                receiver.create_event(body, request, response, idempotency_key="conflict-race", db=db, _=None)
+                return response.status_code
+            except HTTPException as exc:
+                return exc.status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        codes = list(pool.map(post, bodies))
+
+    assert sorted(codes) == [202, 409]
+    with postgres() as db:
+        assert db.scalar(select(func.count()).select_from(Event)) == 1
+
+
 def test_claim_events_uses_postgres_clock_not_skewed_python_clock(postgres, monkeypatch):
     monkeypatch.setattr(worker, "PROCESSING_LEASE", 60)
     with postgres() as db:
