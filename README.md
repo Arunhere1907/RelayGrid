@@ -444,6 +444,7 @@ target. Destination registration and fan-out are not implemented yet.
 | `ALLOW_INSECURE_HTTP_DESTINATIONS` | `false` | boolean (`true`/`false`) | Allow `http://` outbound delivery targets (local dev only) |
 | `DELIVERY_ALLOWED_HOSTS` | empty | comma-separated `host`, `host:port`, IP, or CIDR | Explicit allowlist bypassing private-IP SSRF blocks |
 | `DELIVERY_TIMEOUT_SECONDS` | `10` | finite number `>= 0.1` | Worker HTTP timeout |
+| `WORKER_SHUTDOWN_GRACE_SECONDS` | `20` | finite number `>= DELIVERY_TIMEOUT_SECONDS` | Maximum in-flight delivery drain after shutdown is requested |
 | `DELIVERY_MAX_RESPONSE_BYTES` | `65536` | integer `>= 0` | Worker response drain cap (bytes) |
 | `PROCESSING_LEASE_SECONDS` | `60` | finite number `>= DELIVERY_TIMEOUT_SECONDS + 1` | Worker claim lease |
 | `MAX_DELIVERY_ATTEMPTS` | `5` | integer `>= 1` | Worker retry cap |

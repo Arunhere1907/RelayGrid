@@ -50,6 +50,7 @@ class WorkerSettings:
     allow_insecure_http_destinations: bool = False
     delivery_allowed_hosts: tuple[str, ...] = ()
     delivery_timeout_seconds: float = 10.0
+    shutdown_grace_seconds: float = 20.0
     delivery_max_response_bytes: int = 65_536
     processing_lease_seconds: float = 60.0
     max_delivery_attempts: int = 5
@@ -257,6 +258,9 @@ def _parse_api_settings(env: Mapping[str, str]) -> ApiSettings:
 
 def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
     delivery_timeout = _parse_float(env, "DELIVERY_TIMEOUT_SECONDS", 10.0, min_value=0.1)
+    shutdown_grace = _parse_float(
+        env, "WORKER_SHUTDOWN_GRACE_SECONDS", 20.0, min_value=delivery_timeout
+    )
     min_lease = delivery_timeout + 1.0
     processing_lease = _parse_float(env, "PROCESSING_LEASE_SECONDS", 60.0, min_value=min_lease)
 
@@ -272,6 +276,7 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
         ),
         delivery_allowed_hosts=_parse_allowed_hosts(env),
         delivery_timeout_seconds=delivery_timeout,
+        shutdown_grace_seconds=shutdown_grace,
         delivery_max_response_bytes=_parse_int(env, "DELIVERY_MAX_RESPONSE_BYTES", 65_536, min_value=0),
         processing_lease_seconds=processing_lease,
         max_delivery_attempts=_parse_int(env, "MAX_DELIVERY_ATTEMPTS", 5, min_value=1),
