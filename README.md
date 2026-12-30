@@ -448,6 +448,9 @@ target. Destination registration and fan-out are not implemented yet.
 | `PROCESSING_LEASE_SECONDS` | `60` | finite number `>= DELIVERY_TIMEOUT_SECONDS + 1` | Worker claim lease |
 | `MAX_DELIVERY_ATTEMPTS` | `5` | integer `>= 1` | Worker retry cap |
 | `WORKER_BATCH_SIZE` | `10` | integer `>= 1` | Worker claim batch size |
+| `EVENT_RETENTION_DAYS` | `30` | integer `0..36500`; `0` disables cleanup | Worker terminal event retention |
+| `EVENT_RETENTION_BATCH_SIZE` | `100` | integer `1..10000` | Maximum terminal events deleted per cleanup transaction |
+| `EVENT_RETENTION_INTERVAL_SECONDS` | `60` | finite number `>= 1` | Worker cleanup interval |
 | `WORKER_CONCURRENCY` | `4` | integer `>= 1` | Worker thread pool size |
 | `WORKER_POLL_INTERVAL` | `2` | finite number `>= 0.1` | Worker idle poll interval (seconds) |
 | `RETRY_BACKOFF_BASE_SECONDS` | `2` | finite number `>= 0.1` | Worker retry backoff base |
@@ -458,6 +461,22 @@ target. Destination registration and fan-out are not implemented yet.
 | `LOG_LEVEL` | `INFO` | `CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`, `NOTSET` | API and worker structured logs |
 
 All backend settings are validated once at startup in `app/settings.py`; invalid types, out-of-range values, or missing database configuration fail immediately with an error naming the setting. Tracing variables (`OTEL_*`) are documented under [Tracing](#tracing). Metrics variables (`METRICS_ENABLED`, `WORKER_METRICS_*`) are documented under [Observability and Metrics](#observability-and-metrics).
+
+### Terminal event retention
+
+Workers periodically delete delivered and failed events whose terminal timestamp
+is older than `EVENT_RETENTION_DAYS`, in batches of at most
+`EVENT_RETENTION_BATCH_SIZE`. Delivered events age from `delivered_at`; failed
+events age from their latest completed delivery attempt. Legacy terminal rows
+without the corresponding timestamp fall back to `created_at`. Pending,
+retry-scheduled, and processing events are never eligible. PostgreSQL workers
+lock candidate event rows with `FOR UPDATE SKIP LOCKED`, so concurrent cleanup
+workers take separate batches without holding locks while sending deliveries.
+Deleting an event also deletes its delivery attempts. Its idempotency key is
+kept for the same retention period and becomes reusable when the event is
+deleted; clients should avoid reusing keys inside that period. Set
+`EVENT_RETENTION_DAYS=0` to disable cleanup. This feature adds no schema
+migration.
 
 ### Install dependencies
 
