@@ -16,6 +16,7 @@ from prometheus_client import start_http_server
 from sqlalchemy import func, or_, select
 
 from app import telemetry
+from app.delivery.network_policy import NetworkPolicy, SSRFBlockedError, SSRFProtectedTransport
 from app.db.database import SessionLocal
 from app.db.models import DeliveryAttempt, Event
 from app.metrics import (
@@ -32,6 +33,8 @@ _settings = get_settings()
 _worker_settings = _settings.worker
 
 DELIVERY_URL = _worker_settings.delivery_url
+ALLOW_INSECURE_HTTP_DESTINATIONS = _worker_settings.allow_insecure_http_destinations
+DELIVERY_ALLOWED_HOSTS = _worker_settings.delivery_allowed_hosts
 BATCH_SIZE = _worker_settings.batch_size
 WORKER_CONCURRENCY = _worker_settings.concurrency
 MAX_ATTEMPTS = _worker_settings.max_delivery_attempts
@@ -215,12 +218,24 @@ def _drain_response(response: httpx.Response, max_bytes: int) -> None:
         return
 
 
+def build_network_policy() -> NetworkPolicy:
+    return NetworkPolicy(
+        allow_insecure_http=ALLOW_INSECURE_HTTP_DESTINATIONS,
+        allowed_hosts=DELIVERY_ALLOWED_HOSTS,
+    )
+
+
+def build_delivery_client(policy: NetworkPolicy | None = None) -> httpx.Client:
+    transport = SSRFProtectedTransport(policy=policy or build_network_policy())
+    return httpx.Client(timeout=DELIVERY_TIMEOUT, follow_redirects=False, transport=transport)
+
+
 def send_and_record(
     envelope: dict[str, Any], event_id: UUID, attempt_id: UUID, client: httpx.Client | None
 ) -> str | None:
     """Returns the status of the attempt, or None if another worker has taken over."""
     owns_client = client is None
-    client = client or httpx.Client(timeout=DELIVERY_TIMEOUT, follow_redirects=False)
+    client = client or build_delivery_client()
     started = time.monotonic()
     response_status: int | None = None
     error: str | None = None
@@ -235,6 +250,12 @@ def send_and_record(
                 error = f"Destination returned HTTP {response.status_code}"
                 retryable = response.status_code in (408, 425, 429) or response.status_code >= 500
             _drain_response(response, DELIVERY_MAX_RESPONSE_BYTES)
+    except SSRFBlockedError as exc:
+        error = str(exc)
+        retryable = False
+    except httpx.InvalidURL:
+        error = "Invalid destination URL"
+        retryable = False
     except httpx.RequestError as exc:
         error = f"{type(exc).__name__}: {exc}"
         retryable = True
@@ -308,7 +329,7 @@ def run_worker() -> None:
     )
     metrics_server = start_worker_metrics_server()
     try:
-        with httpx.Client(timeout=DELIVERY_TIMEOUT, follow_redirects=False) as client:
+        with build_delivery_client() as client:
             telemetry.instrument_client(client)
             with ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="relaygrid-delivery") as pool:
                 while not stopping.is_set():

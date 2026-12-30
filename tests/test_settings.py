@@ -24,6 +24,8 @@ def test_defaults_with_database_url():
     assert settings.api.max_event_payload_bytes == 1_048_576
 
     assert settings.worker.delivery_url == "http://127.0.0.1:8001/webhooks/test"
+    assert settings.worker.allow_insecure_http_destinations is False
+    assert settings.worker.delivery_allowed_hosts == ()
     assert settings.worker.delivery_timeout_seconds == 10.0
     assert settings.worker.delivery_max_response_bytes == 65_536
     assert settings.worker.processing_lease_seconds == 60.0
@@ -84,6 +86,8 @@ def test_valid_overrides_and_component_database_config():
             "RELAYGRID_CORS_ORIGINS": "https://app.example, http://localhost:3000 ",
             "MAX_EVENT_PAYLOAD_BYTES": "2048",
             "DELIVERY_URL": "https://hooks.example/ingest",
+            "ALLOW_INSECURE_HTTP_DESTINATIONS": "true",
+            "DELIVERY_ALLOWED_HOSTS": "api:8000, 127.0.0.1:8001 ",
             "DELIVERY_TIMEOUT_SECONDS": "5.5",
             "DELIVERY_MAX_RESPONSE_BYTES": "0",
             "PROCESSING_LEASE_SECONDS": "6.5",
@@ -108,6 +112,8 @@ def test_valid_overrides_and_component_database_config():
     assert settings.api.cors_origins == ("https://app.example", "http://localhost:3000")
     assert settings.api.max_event_payload_bytes == 2048
     assert settings.worker.delivery_url == "https://hooks.example/ingest"
+    assert settings.worker.allow_insecure_http_destinations is True
+    assert settings.worker.delivery_allowed_hosts == ("api:8000", "127.0.0.1:8001")
     assert settings.worker.delivery_timeout_seconds == 5.5
     assert settings.worker.delivery_max_response_bytes == 0
     assert settings.worker.processing_lease_seconds == 6.5
