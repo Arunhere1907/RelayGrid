@@ -46,7 +46,7 @@ jobs:
           for tool in pg_dump pg_restore psql; do
             cat >"$client_bin/$tool" <<EOF
           #!/usr/bin/env bash
-          exec docker run --rm --network host --user "$(id -u):$(id -g)" \
+          exec docker run --rm --network host --user "$(id -u):$(id -g)" -e PGPASSWORD \
             -v /tmp:/tmp postgres:16-alpine "$tool" "\$@"
           EOF
             chmod +x "$client_bin/$tool"
