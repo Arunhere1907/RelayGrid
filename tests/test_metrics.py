@@ -102,7 +102,7 @@ def test_queue_metrics_database_error_preserves_values_and_worker_health(monkeyp
     assert sample_value("relaygrid_queue_events", {"status": "pending"}) == before
     assert "queue_metrics_refresh_failed" in caplog.text
     assert "database connection includes secret details" not in caplog.text
-    assert "RuntimeError" in caplog.text
+    assert getattr(caplog.records[-1], "error", None) == "RuntimeError"
 
 
 @pytest.fixture
