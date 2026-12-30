@@ -177,7 +177,11 @@ def test_failed_migration_rolls_back_and_is_not_recorded(postgres, migrate, tmp_
     assert "should_roll_back" not in inspect(engine).get_table_names()
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+        assert versions == [
+            "0001_durable_delivery.sql",
+            "0002_trace_context.sql",
+            "0003_delivery_error_codes.sql",
+        ]
 
 
 def test_concurrent_migration_runners_serialize_cleanly(postgres_url, migrate, tmp_path):
