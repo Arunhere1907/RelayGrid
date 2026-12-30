@@ -378,6 +378,7 @@ def test_retry_after_delay_seconds_schedules_at_least_upstream_delay(database, m
     monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
     monkeypatch.setattr(worker, "retry_delay", lambda _attempt: 5.0)
     monkeypatch.setattr(worker, "RETRY_AFTER_MAX_SECONDS", 3600.0)
+    monkeypatch.setattr(worker, "_db_now", lambda _db: fixed_now)
 
     event_id = make_event(database)
     claimed = worker.claim_events(now=fixed_now)
@@ -421,6 +422,7 @@ def test_retry_after_shorter_than_backoff_keeps_backoff_and_ignores_terminal(dat
     monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
     monkeypatch.setattr(worker, "MAX_ATTEMPTS", 2)
     monkeypatch.setattr(worker, "retry_delay", lambda _attempt: 30.0)
+    monkeypatch.setattr(worker, "_db_now", lambda _db: fixed_now)
 
     event_id = make_event(database)
     claimed = worker.claim_events(now=fixed_now)
