@@ -26,6 +26,14 @@ flowchart LR
 
 Other Docker-capable PaaS hosts (Fly.io, Railway) work identically using the root [`Dockerfile`](../../Dockerfile) with three separate components: PostgreSQL 16, API web process, and worker background process.
 
+### Cost & Operational Simplicity Notes
+
+- **Render Blueprint (`render.yaml`):** Simplest zero-VM deployment. Managed PostgreSQL `basic-256mb` + `starter` web/worker services avoid sleep/expiry (note: Render's free Postgres tier expires after 30 days and free web services sleep when idle, delaying webhook ingestion).
+- **Railway / Fly.io:** Comparable DX and usage-based pricing; ensure the worker service runs continuously (`min_machines_running = 1` on Fly) so queued events are claimed immediately.
+- **Self-hosted VPS + Docker Compose:** Lowest fixed cost on a single Linux VM when paired with Caddy/Nginx TLS and scheduled `pg_dump` backups.
+
+RelayGrid automatically normalizes PaaS `postgres://` and `postgresql://` connection strings to `postgresql+psycopg://` for SQLAlchemy 2 + `psycopg` v3.
+
 ## Environment Variable Matrix
 
 ### Backend API (`relaygrid-api`)
@@ -94,6 +102,24 @@ curl -sf "<API_URL>/v1/system/info" -H "X-API-Key: <RELAYGRID_API_KEY>"
 ```
 
 Then open `https://relaygrid-frontend.vercel.app/settings`, enter your `RELAYGRID_API_KEY` (held strictly in tab memory until server-side proxy `#40` lands), and click **Save & test connection**.
+
+You can run the same checks automatically with [`scripts/verify_production.sh`](../../scripts/verify_production.sh):
+
+```bash
+API_URL="<API_URL>" \
+FRONTEND_ORIGIN="https://relaygrid-frontend.vercel.app" \
+RELAYGRID_API_KEY="<RELAYGRID_API_KEY>" \
+./scripts/verify_production.sh
+```
+
+## Rollback Procedure
+
+1. **API / Worker rollback:**
+   - **Render:** Open `relaygrid-api` / `relaygrid-worker` → *Events* → click **Rollback** on the last known healthy deploy.
+   - **Docker Compose:** Check out the previous known-good Git commit/tag and run `docker compose -f infrastructure/production/docker-compose.prod.yml --env-file infrastructure/production/.env.production up -d --build api worker`.
+2. **Database migrations:** Current migrations (`0001_durable_delivery.sql`, `0002_trace_context.sql`) are **additive**, so rolling back the API or worker code does not require dropping columns or tables. Never run destructive rollbacks without a verified `pg_dump` backup.
+3. **Frontend rollback (Vercel):** Open the Vercel project → *Deployments* → choose the previous healthy deployment → **Promote to Production**. If rolling back after changing `NEXT_PUBLIC_RELAYGRID_API_URL`, verify the target deployment's env vars match.
+4. **Secret rotation:** Update `RELAYGRID_API_KEY` on the API service first; active sessions receive `401` immediately until operators re-enter the new key.
 
 ## Local Development
 
