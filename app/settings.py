@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from sqlalchemy.engine import URL
 
+from app.delivery.network_policy import AllowlistEntry, NetworkPolicyError
+
 VALID_LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"})
 TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -45,6 +47,8 @@ class WorkerSettings:
     """Webhook delivery worker settings."""
 
     delivery_url: str = "http://127.0.0.1:8001/webhooks/test"
+    allow_insecure_http_destinations: bool = False
+    delivery_allowed_hosts: tuple[str, ...] = ()
     delivery_timeout_seconds: float = 10.0
     delivery_max_response_bytes: int = 65_536
     processing_lease_seconds: float = 60.0
@@ -54,6 +58,7 @@ class WorkerSettings:
     poll_interval_seconds: float = 2.0
     retry_backoff_base_seconds: float = 2.0
     retry_backoff_max_seconds: float = 300.0
+    retry_after_max_seconds: float = 86_400.0
     metrics_host: str = "127.0.0.1"
     metrics_port: int = 9000
     queue_metrics_refresh_seconds: float = 15.0
@@ -176,6 +181,26 @@ def _parse_cors_origins(
     return tuple(origin.strip() for origin in source.split(",") if origin.strip())
 
 
+def _parse_allowed_hosts(
+    env: Mapping[str, str],
+    name: str = "DELIVERY_ALLOWED_HOSTS",
+) -> tuple[str, ...]:
+    raw = env.get(name)
+    if raw is None:
+        return ()
+    entries: list[str] = []
+    for item in raw.split(","):
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        try:
+            AllowlistEntry.parse(cleaned)
+        except NetworkPolicyError as exc:
+            raise SettingsError(f"{name} contains an invalid entry: {exc}") from None
+        entries.append(cleaned.lower())
+    return tuple(entries)
+
+
 def normalize_database_url(url: str) -> str:
     """Normalize PaaS postgres:// and postgresql:// URLs to use psycopg v3."""
     if url.startswith("postgres://"):
@@ -240,6 +265,12 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
 
     return WorkerSettings(
         delivery_url=_parse_http_url(env, "DELIVERY_URL", "http://127.0.0.1:8001/webhooks/test"),
+        allow_insecure_http_destinations=parse_bool_str(
+            env.get("ALLOW_INSECURE_HTTP_DESTINATIONS"),
+            name="ALLOW_INSECURE_HTTP_DESTINATIONS",
+            default=False,
+        ),
+        delivery_allowed_hosts=_parse_allowed_hosts(env),
         delivery_timeout_seconds=delivery_timeout,
         delivery_max_response_bytes=_parse_int(env, "DELIVERY_MAX_RESPONSE_BYTES", 65_536, min_value=0),
         processing_lease_seconds=processing_lease,
@@ -249,6 +280,9 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
         poll_interval_seconds=_parse_float(env, "WORKER_POLL_INTERVAL", 2.0, min_value=0.1),
         retry_backoff_base_seconds=retry_base,
         retry_backoff_max_seconds=retry_max,
+        retry_after_max_seconds=_parse_float(
+            env, "RETRY_AFTER_MAX_SECONDS", 86_400.0, min_value=0.0
+        ),
         metrics_host=_parse_non_empty_str(env, "WORKER_METRICS_HOST", "127.0.0.1"),
         metrics_port=_parse_int(env, "WORKER_METRICS_PORT", 9000, min_value=0, max_value=65535),
         queue_metrics_refresh_seconds=_parse_float(
