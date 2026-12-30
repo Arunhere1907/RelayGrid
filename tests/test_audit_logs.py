@@ -97,7 +97,8 @@ def test_audit_log_supports_time_range_filters(client):
     upper = (now + timedelta(minutes=1)).isoformat()
 
     response = client.get(
-        f"/v1/audit-logs?occurred_after={lower}&occurred_before={upper}"
+        "/v1/audit-logs",
+        params={"occurred_after": lower, "occurred_before": upper},
     )
 
     assert response.status_code == 200
