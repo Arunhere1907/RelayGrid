@@ -1,0 +1,44 @@
+name: Docker
+
+on:
+  push:
+    branches: [main, "feat/durable-delivery"]
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "compose.yaml"
+      - "requirements*.txt"
+      - "app/**"
+      - "migrations/**"
+      - ".github/workflows/docker.yml"
+  pull_request:
+    branches: [main, "feat/durable-delivery"]
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "compose.yaml"
+      - "requirements*.txt"
+      - "app/**"
+      - "migrations/**"
+      - ".github/workflows/docker.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-and-build:
+    name: Validate Compose and build image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Validate Docker Compose configuration
+        env:
+          POSTGRES_PASSWORD: ci-test-password
+        run: docker compose config --quiet
+      - name: Build runtime Docker image
+        run: docker build --tag relaygrid:ci .

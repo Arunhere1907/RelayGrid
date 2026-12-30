@@ -4,8 +4,9 @@ import logging
 import os
 import re
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
@@ -16,7 +17,7 @@ from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import PydanticCustomError
-from sqlalchemy import func, select, text
+from sqlalchemy import String, cast, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -31,6 +32,8 @@ from app.metrics import (
     metrics_enabled,
     render_metrics,
 )
+from app.receiver.console_api import create_console_router
+from app.settings import get_settings
 
 
 class JsonFormatter(logging.Formatter):
@@ -49,17 +52,61 @@ class JsonFormatter(logging.Formatter):
         )
 
 
+_settings = get_settings()
+
 handler = logging.StreamHandler()
 handler.setFormatter(JsonFormatter())
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), handlers=[handler])
+logging.basicConfig(level=_settings.log_level, handlers=[handler])
 logger = logging.getLogger("relaygrid.api")
-MAX_EVENT_PAYLOAD_BYTES = max(1024, int(os.getenv("MAX_EVENT_PAYLOAD_BYTES", str(1024 * 1024))))
+MAX_EVENT_PAYLOAD_BYTES = _settings.api.max_event_payload_bytes
+
+TRUTHY_VALUES = {"1", "true", "yes", "on"}
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in TRUTHY_VALUES
+
+
+def auth_disabled() -> bool:
+    return _env_flag("RELAYGRID_AUTH_DISABLED", default=False)
+
+
+def test_webhook_enabled() -> bool:
+    return _env_flag("ENABLE_TEST_WEBHOOK", default=False)
+
+
+def validate_auth_config() -> None:
+    raw_key = os.getenv("RELAYGRID_API_KEY")
+    if raw_key is not None and not raw_key.strip():
+        if raw_key == "" and auth_disabled():
+            return
+        raise RuntimeError(
+            "RELAYGRID_API_KEY cannot be empty or whitespace. "
+            "Set a non-empty key or explicitly set RELAYGRID_AUTH_DISABLED=true for local development."
+        )
+    if not raw_key and not auth_disabled():
+        raise RuntimeError(
+            "RELAYGRID_API_KEY must be set unless RELAYGRID_AUTH_DISABLED=true is explicitly enabled for local development."
+        )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    validate_auth_config()
+    if auth_disabled() and not os.getenv("RELAYGRID_API_KEY"):
+        logger.warning("auth_disabled_local_mode")
+    yield
+
 
 telemetry.start("relaygrid-api")
 app = FastAPI(
     title="RelayGrid",
     description="Durable webhook event ingestion and delivery",
     version="0.2.0",
+    lifespan=lifespan,
     telemetry={
         # An exporter of its own would send every attribute.
         "auto_configure": False,
@@ -70,11 +117,7 @@ app = FastAPI(
         "operation_spans": False,
     },
 )
-cors_origins = [
-    origin.strip()
-    for origin in os.getenv("RELAYGRID_CORS_ORIGINS", "http://localhost:3000").split(",")
-    if origin.strip()
-]
+cors_origins = list(_settings.api.cors_origins)
 
 
 class RequestIdMiddleware:
@@ -250,8 +293,16 @@ class AttemptResponse(BaseModel):
 
 async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
     expected = os.getenv("RELAYGRID_API_KEY")
-    if expected and (x_api_key is None or not hmac.compare_digest(x_api_key, expected)):
-        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    if expected is not None and expected.strip():
+        if x_api_key is None or not hmac.compare_digest(
+            x_api_key.encode("utf-8"),
+            expected.encode("utf-8"),
+        ):
+            raise HTTPException(status_code=401, detail="Invalid or missing API key")
+        return
+    if auth_disabled() and expected in (None, ""):
+        return
+    raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
 def request_id_for(request: Request) -> str:
@@ -388,6 +439,10 @@ def list_events(
     offset: int = Query(default=0, ge=0),
     status: EventStatus | None = Query(default=None),
     event_type: str | None = Query(default=None, min_length=1, max_length=255),
+    q: Annotated[str | None, Query(max_length=255)] = None,
+    created_after: Annotated[datetime | None, Query()] = None,
+    created_before: Annotated[datetime | None, Query()] = None,
+    sort: Annotated[Literal["newest", "oldest", "attempts_desc"], Query()] = "newest",
     db: Session = Depends(get_db),
     _: None = Depends(require_api_key),
 ):
@@ -399,7 +454,31 @@ def list_events(
     if event_type:
         query = query.where(Event.event_type == event_type)
         count_query = count_query.where(Event.event_type == event_type)
-    items = db.scalars(query.order_by(Event.created_at.desc(), Event.id).limit(limit).offset(offset)).all()
+    if q and q.strip():
+        escaped = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        predicate = or_(
+            Event.event_type.ilike(pattern, escape="\\"),
+            Event.request_id.ilike(pattern, escape="\\"),
+            cast(Event.id, String).ilike(pattern, escape="\\"),
+        )
+        query = query.where(predicate)
+        count_query = count_query.where(predicate)
+    if created_after is not None:
+        query = query.where(Event.created_at >= created_after)
+        count_query = count_query.where(Event.created_at >= created_after)
+    if created_before is not None:
+        query = query.where(Event.created_at <= created_before)
+        count_query = count_query.where(Event.created_at <= created_before)
+
+    if sort == "oldest":
+        ordering = (Event.created_at.asc(), Event.id.asc())
+    elif sort == "attempts_desc":
+        ordering = (Event.attempts.desc(), Event.created_at.desc(), Event.id.desc())
+    else:
+        ordering = (Event.created_at.desc(), Event.id.desc())
+
+    items = db.scalars(query.order_by(*ordering).limit(limit).offset(offset)).all()
     return EventPage(
         items=[
             EventResponse(
@@ -504,4 +583,14 @@ def replay_event(
 
 @app.post("/webhooks/test")
 def test_webhook(payload: dict[str, Any]):
+    if not test_webhook_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
     return {"received": True, "message": "Webhook successfully delivered"}
+
+
+app.include_router(
+    create_console_router(
+        auth_dependency=require_api_key,
+        test_webhook_flag=test_webhook_enabled,
+    )
+)

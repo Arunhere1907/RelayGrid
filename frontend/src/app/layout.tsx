@@ -1,11 +1,11 @@
-
 import type { Metadata } from "next";
+import { AppProvider } from "@/components/providers/app-provider";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "RelayGrid — Webhook Infrastructure",
+  title: "RelayGrid — Durable Webhook Infrastructure",
   description:
-    "Monitor, inspect and manage reliable webhook event delivery with RelayGrid.",
+    "Ingest, monitor, inspect, and replay webhook events with durable delivery tracking.",
 };
 
 export default function RootLayout({
@@ -14,8 +14,10 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
-      <body>{children}</body>
+    <html lang="en" data-theme="dark" suppressHydrationWarning>
+      <body>
+        <AppProvider>{children}</AppProvider>
+      </body>
     </html>
   );
 }

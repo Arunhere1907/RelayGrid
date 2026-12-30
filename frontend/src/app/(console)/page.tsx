@@ -1,3 +1,5 @@
-import { OverviewPage } from "@/components/dashboard-pages";
+import { OverviewView } from "@/components/features/overview-view";
 
-export default function Page() { return <OverviewPage />; }
+export default function OverviewPage() {
+  return <OverviewView />;
+}

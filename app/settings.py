@@ -1,0 +1,283 @@
+"""Centralized, typed runtime configuration for the RelayGrid API, worker, and database."""
+
+from __future__ import annotations
+
+import math
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from functools import lru_cache
+from urllib.parse import urlsplit
+
+from dotenv import load_dotenv
+from sqlalchemy.engine import URL
+
+VALID_LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"})
+TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+class SettingsError(ValueError):
+    """Raised when required configuration is missing or a setting fails validation."""
+
+
+@dataclass(frozen=True)
+class DatabaseSettings:
+    """Database connection and SQLAlchemy pool settings."""
+
+    url: str
+    pool_size: int = 5
+    max_overflow: int = 10
+    pool_recycle_seconds: int = 1800
+
+
+@dataclass(frozen=True)
+class ApiSettings:
+    """HTTP API receiver settings."""
+
+    api_key: str | None = None
+    cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
+    max_event_payload_bytes: int = 1_048_576
+
+
+@dataclass(frozen=True)
+class WorkerSettings:
+    """Webhook delivery worker settings."""
+
+    delivery_url: str = "http://127.0.0.1:8001/webhooks/test"
+    delivery_timeout_seconds: float = 10.0
+    delivery_max_response_bytes: int = 65_536
+    processing_lease_seconds: float = 60.0
+    max_delivery_attempts: int = 5
+    batch_size: int = 10
+    concurrency: int = 4
+    poll_interval_seconds: float = 2.0
+    retry_backoff_base_seconds: float = 2.0
+    retry_backoff_max_seconds: float = 300.0
+    metrics_host: str = "127.0.0.1"
+    metrics_port: int = 9000
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Validated runtime settings for all RelayGrid backend services."""
+
+    database: DatabaseSettings
+    api: ApiSettings
+    worker: WorkerSettings
+    log_level: str = "INFO"
+    metrics_enabled: bool = True
+
+
+def _parse_int(
+    env: Mapping[str, str],
+    name: str,
+    default: int,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    raw = env.get(name)
+    if raw is None:
+        value = default
+    else:
+        stripped = raw.strip()
+        if not stripped:
+            raise SettingsError(f"{name} must be an integer")
+        try:
+            value = int(stripped)
+        except ValueError:
+            raise SettingsError(f"{name} must be an integer") from None
+
+    if min_value is not None and max_value is not None and not (min_value <= value <= max_value):
+        raise SettingsError(f"{name} must be between {min_value} and {max_value}")
+    if min_value is not None and value < min_value:
+        raise SettingsError(f"{name} must be >= {min_value}")
+    if max_value is not None and value > max_value:
+        raise SettingsError(f"{name} must be <= {max_value}")
+    return value
+
+
+def _parse_float(
+    env: Mapping[str, str],
+    name: str,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    raw = env.get(name)
+    if raw is None:
+        value = default
+    else:
+        stripped = raw.strip()
+        if not stripped:
+            raise SettingsError(f"{name} must be a number")
+        try:
+            value = float(stripped)
+        except ValueError:
+            raise SettingsError(f"{name} must be a number") from None
+
+    if not math.isfinite(value):
+        raise SettingsError(f"{name} must be a finite number")
+    if min_value is not None and value < min_value:
+        raise SettingsError(f"{name} must be >= {min_value}")
+    if max_value is not None and value > max_value:
+        raise SettingsError(f"{name} must be <= {max_value}")
+    return value
+
+
+def parse_bool_str(raw: str | None, *, name: str, default: bool) -> bool:
+    """Parse a boolean environment variable value with explicit validation."""
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in TRUE_VALUES:
+        return True
+    if normalized in FALSE_VALUES:
+        return False
+    raise SettingsError(f"{name} must be a boolean (true/false, 1/0, yes/no, on/off)")
+
+
+def _parse_http_url(env: Mapping[str, str], name: str, default: str) -> str:
+    raw = env.get(name)
+    value = default if raw is None else raw.strip()
+    parsed = urlsplit(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise SettingsError(f"{name} must be a valid http:// or https:// URL")
+    return value
+
+
+def _parse_non_empty_str(env: Mapping[str, str], name: str, default: str) -> str:
+    raw = env.get(name)
+    value = default if raw is None else raw.strip()
+    if not value:
+        raise SettingsError(f"{name} must not be empty")
+    return value
+
+
+def _parse_log_level(env: Mapping[str, str], name: str = "LOG_LEVEL", default: str = "INFO") -> str:
+    raw = env.get(name)
+    value = default if raw is None else raw.strip().upper()
+    if value not in VALID_LOG_LEVELS:
+        allowed = ", ".join(sorted(VALID_LOG_LEVELS))
+        raise SettingsError(f"{name} must be one of {allowed}")
+    return value
+
+
+def _parse_cors_origins(
+    env: Mapping[str, str],
+    name: str = "RELAYGRID_CORS_ORIGINS",
+    default: str = "http://localhost:3000,http://127.0.0.1:3000",
+) -> tuple[str, ...]:
+    raw = env.get(name)
+    source = default if raw is None else raw
+    return tuple(origin.strip() for origin in source.split(",") if origin.strip())
+
+
+def normalize_database_url(url: str) -> str:
+    """Normalize PaaS postgres:// and postgresql:// URLs to use psycopg v3."""
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
+def _parse_database_settings(env: Mapping[str, str]) -> DatabaseSettings:
+    raw_url = (env.get("DATABASE_URL") or "").strip()
+    if "DATABASE_PORT" in env:
+        port = _parse_int(env, "DATABASE_PORT", 5432, min_value=1, max_value=65535)
+    else:
+        port = 5432
+
+    if raw_url:
+        url = normalize_database_url(raw_url)
+    else:
+        host = (env.get("DATABASE_HOST") or "").strip()
+        password = env.get("DATABASE_PASSWORD")
+        if not host or not password:
+            raise SettingsError(
+                "DATABASE_URL or both DATABASE_HOST and DATABASE_PASSWORD must be configured"
+            )
+        user = _parse_non_empty_str(env, "DATABASE_USER", "relaygrid")
+        database_name = _parse_non_empty_str(env, "DATABASE_NAME", "relaygrid")
+        url = URL.create(
+            drivername="postgresql+psycopg",
+            username=user,
+            password=password,
+            host=host,
+            port=port,
+            database=database_name,
+        ).render_as_string(hide_password=False)
+
+    return DatabaseSettings(
+        url=url,
+        pool_size=_parse_int(env, "DB_POOL_SIZE", 5, min_value=1),
+        max_overflow=_parse_int(env, "DB_MAX_OVERFLOW", 10, min_value=0),
+        pool_recycle_seconds=_parse_int(env, "DB_POOL_RECYCLE_SECONDS", 1800, min_value=0),
+    )
+
+
+def _parse_api_settings(env: Mapping[str, str]) -> ApiSettings:
+    raw_key = env.get("RELAYGRID_API_KEY")
+    api_key = raw_key if raw_key else None
+    return ApiSettings(
+        api_key=api_key,
+        cors_origins=_parse_cors_origins(env),
+        max_event_payload_bytes=_parse_int(env, "MAX_EVENT_PAYLOAD_BYTES", 1_048_576, min_value=1024),
+    )
+
+
+def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
+    delivery_timeout = _parse_float(env, "DELIVERY_TIMEOUT_SECONDS", 10.0, min_value=0.1)
+    min_lease = delivery_timeout + 1.0
+    processing_lease = _parse_float(env, "PROCESSING_LEASE_SECONDS", 60.0, min_value=min_lease)
+
+    retry_base = _parse_float(env, "RETRY_BACKOFF_BASE_SECONDS", 2.0, min_value=0.1)
+    retry_max = _parse_float(env, "RETRY_BACKOFF_MAX_SECONDS", 300.0, min_value=retry_base)
+
+    return WorkerSettings(
+        delivery_url=_parse_http_url(env, "DELIVERY_URL", "http://127.0.0.1:8001/webhooks/test"),
+        delivery_timeout_seconds=delivery_timeout,
+        delivery_max_response_bytes=_parse_int(env, "DELIVERY_MAX_RESPONSE_BYTES", 65_536, min_value=0),
+        processing_lease_seconds=processing_lease,
+        max_delivery_attempts=_parse_int(env, "MAX_DELIVERY_ATTEMPTS", 5, min_value=1),
+        batch_size=_parse_int(env, "WORKER_BATCH_SIZE", 10, min_value=1),
+        concurrency=_parse_int(env, "WORKER_CONCURRENCY", 4, min_value=1),
+        poll_interval_seconds=_parse_float(env, "WORKER_POLL_INTERVAL", 2.0, min_value=0.1),
+        retry_backoff_base_seconds=retry_base,
+        retry_backoff_max_seconds=retry_max,
+        metrics_host=_parse_non_empty_str(env, "WORKER_METRICS_HOST", "127.0.0.1"),
+        metrics_port=_parse_int(env, "WORKER_METRICS_PORT", 9000, min_value=0, max_value=65535),
+    )
+
+
+def load_settings(
+    env: Mapping[str, str] | None = None,
+    *,
+    load_env_file: bool | None = None,
+) -> Settings:
+    """Load and validate all RelayGrid runtime settings from the environment."""
+    if env is None:
+        if load_env_file is not False:
+            load_dotenv()
+        source: Mapping[str, str] = os.environ
+    else:
+        if load_env_file is True:
+            load_dotenv()
+        source = env
+
+    return Settings(
+        database=_parse_database_settings(source),
+        api=_parse_api_settings(source),
+        worker=_parse_worker_settings(source),
+        log_level=_parse_log_level(source),
+        metrics_enabled=parse_bool_str(source.get("METRICS_ENABLED"), name="METRICS_ENABLED", default=True),
+    )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return the cached, validated runtime settings."""
+    return load_settings()
