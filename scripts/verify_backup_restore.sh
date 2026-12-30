@@ -48,8 +48,8 @@ cleanup() {
     wait "$api_pid" >/dev/null 2>&1 || true
   fi
   if (( seeded )); then
-    psql -X -q -v ON_ERROR_STOP=1 -v run_id="$run_id" \
-      -c "DELETE FROM events WHERE payload ->> 'smoke_run' = :'run_id'" "$DATABASE_URL" \
+    psql -X -q -v ON_ERROR_STOP=1 \
+      -c "DELETE FROM events WHERE payload ->> 'smoke_run' = '$run_id'" "$DATABASE_URL" \
       >/dev/null 2>&1 || true
   fi
   rm -rf "$work_dir"
