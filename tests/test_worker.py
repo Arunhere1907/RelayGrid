@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import logging
 from random import Random
-from threading import Event, Thread
+from threading import Event as SignalEvent, Thread
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
@@ -23,9 +23,9 @@ def make_event(factory, **values):
 
 def test_worker_shutdown_drains_inflight_delivery_and_closes_metrics(monkeypatch):
     monkeypatch.delenv("METRICS_ENABLED", raising=False)
-    started = Event()
-    release = Event()
-    completed = Event()
+    started = SignalEvent()
+    release = SignalEvent()
+    completed = SignalEvent()
 
     class FakeClient:
         def __enter__(self):
@@ -78,9 +78,9 @@ def test_worker_shutdown_drains_inflight_delivery_and_closes_metrics(monkeypatch
 def test_worker_shutdown_timeout_logs_counts_and_closes_metrics(monkeypatch, caplog):
     monkeypatch.delenv("METRICS_ENABLED", raising=False)
     monkeypatch.setattr(worker, "WORKER_SHUTDOWN_GRACE_SECONDS", 0.01)
-    started = Event()
-    release = Event()
-    completed = Event()
+    started = SignalEvent()
+    release = SignalEvent()
+    completed = SignalEvent()
 
     class FakeClient:
         def __enter__(self):
@@ -139,9 +139,9 @@ def test_worker_shutdown_timeout_logs_counts_and_closes_metrics(monkeypatch, cap
 
 def test_shutdown_drain_cancels_queued_delivery_futures(monkeypatch):
     monkeypatch.setattr(worker, "WORKER_SHUTDOWN_GRACE_SECONDS", 0.01)
-    running_started = Event()
-    release_running = Event()
-    queued_started = Event()
+    running_started = SignalEvent()
+    release_running = SignalEvent()
+    queued_started = SignalEvent()
     worker.stopping.clear()
 
     def running_task():
