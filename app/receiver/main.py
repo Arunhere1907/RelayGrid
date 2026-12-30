@@ -6,6 +6,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from enum import StrEnum
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
@@ -23,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app import telemetry
 from app.db.database import get_db
-from app.db.models import DeliveryAttempt, Event
+from app.db.models import AuditLog, DeliveryAttempt, Event
 from app.metrics import (
     EVENTS_INGESTED_TOTAL,
     EVENTS_REPLAYED_TOTAL,
@@ -205,6 +206,25 @@ app.add_middleware(
 EventStatus = Literal["pending", "processing", "retry_scheduled", "delivered", "failed"]
 
 
+class AuditAction(StrEnum):
+    EVENT_REPLAYED = "event.replayed"
+    DESTINATION_CREATED = "destination.created"
+    DESTINATION_UPDATED = "destination.updated"
+    DESTINATION_DELETED = "destination.deleted"
+    SECRET_ROTATED = "secret.rotated"
+    API_KEY_REVOKED = "api_key.revoked"
+
+
+AUDIT_METADATA_ALLOWLIST = {
+    AuditAction.EVENT_REPLAYED: frozenset({"original_event_id", "replayed_event_id"}),
+    AuditAction.DESTINATION_CREATED: frozenset(),
+    AuditAction.DESTINATION_UPDATED: frozenset(),
+    AuditAction.DESTINATION_DELETED: frozenset(),
+    AuditAction.SECRET_ROTATED: frozenset(),
+    AuditAction.API_KEY_REVOKED: frozenset(),
+}
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     errors = exc.errors()
@@ -277,6 +297,24 @@ class EventPage(BaseModel):
     offset: int
 
 
+class AuditLogResponse(BaseModel):
+    id: UUID
+    occurred_at: datetime
+    action: AuditAction
+    resource_type: str
+    resource_id: str
+    actor_id: str | None
+    request_id: str | None
+    metadata: dict[str, str]
+
+
+class AuditLogPage(BaseModel):
+    items: list[AuditLogResponse]
+    total: int
+    limit: int
+    offset: int
+
+
 class AttemptResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -323,12 +361,53 @@ def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
     )
 
 
-def save_event(db: Session, event: Event, replay_of: Event | None = None) -> None:
+def make_audit_log(
+    *,
+    action: AuditAction,
+    resource_type: str,
+    resource_id: str,
+    request_id: str | None,
+    metadata: dict[str, str] | None = None,
+) -> AuditLog:
+    """Build an audit row after validating the action's safe metadata keys."""
+    details = metadata or {}
+    allowed_keys = AUDIT_METADATA_ALLOWLIST[action]
+    if not set(details).issubset(allowed_keys):
+        raise ValueError("audit metadata contains an unsupported field")
+    if any(not isinstance(value, str) or len(value) > 255 for value in details.values()):
+        raise ValueError("audit metadata values must be bounded strings")
+    if len(resource_type) > 64 or len(resource_id) > 255:
+        raise ValueError("audit resource identity exceeds its storage limit")
+    if action is AuditAction.EVENT_REPLAYED:
+        try:
+            UUID(resource_id)
+            for value in details.values():
+                UUID(value)
+        except ValueError as exc:
+            raise ValueError("event replay audit metadata may contain only event IDs") from exc
+    return AuditLog(
+        action=action.value,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        actor_id=None,
+        request_id=request_id,
+        audit_metadata=details,
+    )
+
+
+def save_event(
+    db: Session,
+    event: Event,
+    replay_of: Event | None = None,
+    audit_log: AuditLog | None = None,
+) -> None:
     """Store the event with the trace that its deliveries will continue."""
     links = telemetry.links(replay_of.traceparent) if replay_of else []
     with telemetry.span("relaygrid.accept", SpanKind.PRODUCER, links=links) as span:
         event.traceparent = telemetry.traceparent()
         db.add(event)
+        if audit_log is not None:
+            db.add(audit_log)
         db.commit()
         db.refresh(event)
         span.set_attribute("relaygrid.event.id", str(event.id))
@@ -566,6 +645,57 @@ def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depen
     ]
 
 
+@app.get("/v1/audit-logs", response_model=AuditLogPage)
+def list_audit_logs(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    action: AuditAction | None = Query(default=None),
+    resource_id: Annotated[str | None, Query(max_length=255)] = None,
+    occurred_after: datetime | None = Query(default=None),
+    occurred_before: datetime | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_api_key),
+):
+    query = select(AuditLog)
+    count_query = select(func.count()).select_from(AuditLog)
+    if action is not None:
+        query = query.where(AuditLog.action == action.value)
+        count_query = count_query.where(AuditLog.action == action.value)
+    if resource_id is not None:
+        query = query.where(AuditLog.resource_id == resource_id)
+        count_query = count_query.where(AuditLog.resource_id == resource_id)
+    if occurred_after is not None:
+        query = query.where(AuditLog.occurred_at >= occurred_after)
+        count_query = count_query.where(AuditLog.occurred_at >= occurred_after)
+    if occurred_before is not None:
+        query = query.where(AuditLog.occurred_at <= occurred_before)
+        count_query = count_query.where(AuditLog.occurred_at <= occurred_before)
+
+    records = db.scalars(
+        query.order_by(AuditLog.occurred_at.desc(), AuditLog.id.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return AuditLogPage(
+        items=[
+            AuditLogResponse(
+                id=record.id,
+                occurred_at=record.occurred_at,
+                action=record.action,
+                resource_type=record.resource_type,
+                resource_id=record.resource_id,
+                actor_id=record.actor_id,
+                request_id=record.request_id,
+                metadata=record.audit_metadata,
+            )
+            for record in records
+        ],
+        total=db.scalar(count_query) or 0,
+        limit=limit,
+        offset=offset,
+    )
+
+
 @app.post("/v1/events/{event_id}/replay", response_model=EventResponse, status_code=202)
 def replay_event(
     event_id: UUID,
@@ -581,9 +711,24 @@ def replay_event(
         raise HTTPException(status_code=404, detail="Event not found")
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id
-    replay = Event(event_type=original.event_type, payload=original.payload, request_id=request_id)
+    replay = Event(
+        id=uuid4(),
+        event_type=original.event_type,
+        payload=original.payload,
+        request_id=request_id,
+    )
+    audit_log = make_audit_log(
+        action=AuditAction.EVENT_REPLAYED,
+        resource_type="event",
+        resource_id=str(original.id),
+        request_id=request_id,
+        metadata={
+            "original_event_id": str(original.id),
+            "replayed_event_id": str(replay.id),
+        },
+    )
     try:
-        save_event(db, replay, replay_of=original)
+        save_event(db, replay, replay_of=original, audit_log=audit_log)
     except SQLAlchemyError:
         db.rollback()
         logger.exception("event_persist_failed", extra={"fields": {"request_id": request_id}})
