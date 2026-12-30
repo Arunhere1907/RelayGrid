@@ -7,6 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from uuid import UUID
 
@@ -14,7 +15,8 @@ import httpx
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind, StatusCode
 from prometheus_client import start_http_server
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app import telemetry
 from app.delivery.network_policy import NetworkPolicy, SSRFBlockedError, SSRFProtectedTransport
@@ -51,6 +53,9 @@ BACKOFF_BASE = _worker_settings.retry_backoff_base_seconds
 BACKOFF_MAX = _worker_settings.retry_backoff_max_seconds
 WORKER_METRICS_HOST = _worker_settings.metrics_host
 WORKER_METRICS_PORT = _worker_settings.metrics_port
+WORKER_HEALTH_HOST = _worker_settings.health_host
+WORKER_HEALTH_PORT = _worker_settings.health_port
+WORKER_HEALTH_MAX_STALL_SECONDS = _worker_settings.health_max_stall_seconds
 QUEUE_METRICS_REFRESH_SECONDS = _worker_settings.queue_metrics_refresh_seconds
 RETRY_AFTER_MAX_SECONDS = _worker_settings.retry_after_max_seconds
 
@@ -74,6 +79,8 @@ class JsonFormatter(logging.Formatter):
             "signal",
             "metrics_host",
             "metrics_port",
+            "health_host",
+            "health_port",
         ):
             if hasattr(record, key):
                 data[key] = getattr(record, key)
@@ -89,6 +96,20 @@ logger = logging.getLogger("relaygrid.worker")
 stopping = threading.Event()
 _queue_metrics_refresh_lock = threading.Lock()
 _queue_metrics_last_refresh: float | None = None
+_worker_heartbeat_lock = threading.Lock()
+_worker_heartbeat_at = time.monotonic()
+
+
+def mark_worker_heartbeat() -> None:
+    global _worker_heartbeat_at
+    with _worker_heartbeat_lock:
+        _worker_heartbeat_at = time.monotonic()
+
+
+def _worker_is_fresh() -> bool:
+    with _worker_heartbeat_lock:
+        heartbeat_at = _worker_heartbeat_at
+    return time.monotonic() - heartbeat_at <= WORKER_HEALTH_MAX_STALL_SECONDS
 
 
 def aware_utc(value: datetime) -> datetime:
@@ -423,20 +444,80 @@ def start_worker_metrics_server(port: int | None = None, addr: str | None = None
     return server
 
 
+def start_worker_health_server(port: int | None = None, addr: str | None = None):
+    """Start private liveness and database readiness probes independently of metrics."""
+    target_port = WORKER_HEALTH_PORT if port is None else port
+    target_addr = WORKER_HEALTH_HOST if addr is None else addr
+    if target_port <= 0:
+        return None
+
+    class ProbeHandler(BaseHTTPRequestHandler):
+        def _respond(self, status_code: int, body: dict[str, str]) -> None:
+            encoded = json.dumps(body).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                if stopping.is_set() or not _worker_is_fresh():
+                    self._respond(503, {"status": "unhealthy"})
+                else:
+                    self._respond(200, {"status": "healthy"})
+                return
+
+            if self.path == "/ready":
+                if stopping.is_set() or not _worker_is_fresh():
+                    self._respond(503, {"status": "unready"})
+                    return
+                try:
+                    with suppress_instrumentation(), SessionLocal() as db:
+                        db.execute(text("SELECT 1"))
+                except SQLAlchemyError:
+                    self._respond(503, {"status": "database_unavailable"})
+                    return
+                self._respond(200, {"status": "ready"})
+                return
+
+            self._respond(404, {"detail": "Not Found"})
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer((target_addr, target_port), ProbeHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(
+        target=server.serve_forever,
+        name="relaygrid-worker-health",
+        daemon=True,
+    )
+    thread.start()
+    logger.info("worker_health_started", extra={"health_host": target_addr, "health_port": target_port})
+    return server
+
+
 def run_worker() -> None:
     logger.info(
         "worker_started",
         extra={"delivery_url": DELIVERY_URL, "max_attempts": MAX_ATTEMPTS, "concurrency": WORKER_CONCURRENCY},
     )
-    metrics_server = start_worker_metrics_server()
+    mark_worker_heartbeat()
+    metrics_server = None
+    health_server = None
     try:
+        metrics_server = start_worker_metrics_server()
+        health_server = start_worker_health_server()
         with build_delivery_client() as client:
             telemetry.instrument_client(client)
             with ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="relaygrid-delivery") as pool:
                 while not stopping.is_set():
+                    mark_worker_heartbeat()
                     if metrics_enabled():
                         refresh_queue_metrics()
                     claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
+                    mark_worker_heartbeat()
                     futures = [pool.submit(deliver_event, event_id, attempt_id, client) for event_id, attempt_id in claimed]
                     for future in as_completed(futures):
                         try:
@@ -445,9 +526,13 @@ def run_worker() -> None:
                             if metrics_enabled():
                                 WORKER_DELIVERY_ERRORS_TOTAL.inc()
                             logger.exception("delivery_worker_error")
+                    mark_worker_heartbeat()
                     if not claimed:
                         stopping.wait(POLL_INTERVAL)
     finally:
+        if health_server is not None:
+            health_server.shutdown()
+            health_server.server_close()
         if metrics_server is not None:
             metrics_server.shutdown()
             metrics_server.server_close()

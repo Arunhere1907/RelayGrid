@@ -56,6 +56,9 @@ RelayGrid automatically normalizes PaaS `postgres://` and `postgresql://` connec
 | `PROCESSING_LEASE_SECONDS` | `60` | Must exceed `DELIVERY_TIMEOUT_SECONDS + 1` |
 | `WORKER_STOP_GRACE_PERIOD` | `30s` | Must exceed `DELIVERY_TIMEOUT_SECONDS` |
 | `WORKER_METRICS_PORT` | `0` (Render) or `9000` (internal) | Avoid exposing worker port publicly |
+| `WORKER_HEALTH_HOST` | `0.0.0.0` | Bind probes to the worker's private network interface |
+| `WORKER_HEALTH_PORT` | `9001` | Keep private; must differ from the worker metrics port |
+| `WORKER_HEALTH_MAX_STALL_SECONDS` | `35` | Must allow at least the delivery timeout plus polling interval |
 
 ### Frontend (Vercel Project Settings)
 

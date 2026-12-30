@@ -450,6 +450,9 @@ target. Destination registration and fan-out are not implemented yet.
 | `WORKER_BATCH_SIZE` | `10` | integer `>= 1` | Worker claim batch size |
 | `WORKER_CONCURRENCY` | `4` | integer `>= 1` | Worker thread pool size |
 | `WORKER_POLL_INTERVAL` | `2` | finite number `>= 0.1` | Worker idle poll interval (seconds) |
+| `WORKER_HEALTH_HOST` | `0.0.0.0` | non-empty bind address | Worker health probe listener |
+| `WORKER_HEALTH_PORT` | `9001` | integer `1..65535` | Worker `/health` and `/ready` listener; must differ from metrics port |
+| `WORKER_HEALTH_MAX_STALL_SECONDS` | `35` | finite number `>= DELIVERY_TIMEOUT_SECONDS + WORKER_POLL_INTERVAL` | Maximum age of worker poll heartbeat |
 | `RETRY_BACKOFF_BASE_SECONDS` | `2` | finite number `>= 0.1` | Worker retry backoff base |
 | `RETRY_BACKOFF_MAX_SECONDS` | `300` | finite number `>= RETRY_BACKOFF_BASE_SECONDS` | Worker retry backoff cap |
 | `DB_POOL_SIZE` | `5` | integer `>= 1` | SQLAlchemy pool size |
@@ -626,6 +629,7 @@ RelayGrid exposes Prometheus-compatible text metrics (`text/plain; version=0.0.4
 |---|---|---|---|
 | API (`app.receiver.main`) | `http://127.0.0.1:8001/metrics` | `http://api:8000/metrics` | `METRICS_ENABLED` (`true` by default; `false` returns `404`) |
 | Worker (`app.worker.main`) | `http://127.0.0.1:9000/metrics` | `http://worker:9000/metrics` | `METRICS_ENABLED`, `WORKER_METRICS_HOST` (`127.0.0.1` local, `0.0.0.0` in Compose), `WORKER_METRICS_PORT` (`9000` by default; `0` disables the server), `QUEUE_METRICS_REFRESH_SECONDS` (`15` by default) |
+| Worker probes | `http://127.0.0.1:9001/health` and `/ready` | `http://worker:9001/health` and `/ready` | `WORKER_HEALTH_HOST`, `WORKER_HEALTH_PORT`, `WORKER_HEALTH_MAX_STALL_SECONDS`; available independently of Prometheus |
 
 Both `/metrics` endpoints are unauthenticated, including when `RELAYGRID_API_KEY` protects the API routes. Expose them only on trusted or internal networks; the Compose host bindings default to loopback, while the worker endpoint is also reachable by containers on the Compose network. Restrict access with network policy, firewall rules, or a private scrape network when deploying outside this local setup.
 

@@ -1,12 +1,14 @@
 import http.client
 import socket
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.db.models import DeliveryAttempt, Event
 from app.receiver import main as receiver
@@ -307,6 +309,7 @@ def test_claim_commit_failure_does_not_increment_metrics(database, monkeypatch):
 def test_worker_delivery_task_exception_increments_delivery_errors(monkeypatch):
     monkeypatch.delenv("METRICS_ENABLED", raising=False)
     monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: None)
+    monkeypatch.setattr(worker, "start_worker_health_server", lambda: None)
     monkeypatch.setattr(worker.telemetry, "instrument_client", lambda client: None)
     monkeypatch.setattr(worker, "claim_events", lambda **kwargs: [("event", "attempt")])
     before = sample_value("relaygrid_worker_delivery_errors_total")
@@ -370,5 +373,62 @@ def test_worker_metrics_server_serves_and_stops_cleanly(monkeypatch):
         assert resp.status == 200
         assert "relaygrid_delivery_attempts_total" in body
     finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_worker_health_probes_cover_heartbeat_database_and_shutdown(monkeypatch):
+    monkeypatch.setenv("METRICS_ENABLED", "false")
+    monkeypatch.setattr(worker, "WORKER_HEALTH_MAX_STALL_SECONDS", 1.0)
+    assert worker.start_worker_health_server(port=0) is None
+    worker.stopping.clear()
+
+    class FakeDatabase:
+        unavailable = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, _query):
+            if self.unavailable:
+                raise SQLAlchemyError("database unavailable")
+
+    database = FakeDatabase()
+    monkeypatch.setattr(worker, "SessionLocal", lambda: database)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+
+    worker.mark_worker_heartbeat()
+    server = worker.start_worker_health_server(port=free_port, addr="127.0.0.1")
+    assert server is not None
+
+    def get_status(path):
+        conn = http.client.HTTPConnection("127.0.0.1", free_port, timeout=2)
+        conn.request("GET", path)
+        response = conn.getresponse()
+        response.read()
+        conn.close()
+        return response.status
+
+    try:
+        assert get_status("/health") == 200
+        assert get_status("/ready") == 200
+        monkeypatch.setattr(worker, "_worker_heartbeat_at", time.monotonic() - 2)
+        assert get_status("/health") == 503
+        assert get_status("/ready") == 503
+        worker.mark_worker_heartbeat()
+        database.unavailable = True
+        assert get_status("/ready") == 503
+        database.unavailable = False
+        assert get_status("/ready") == 200
+        worker.stopping.set()
+        assert get_status("/health") == 503
+        assert get_status("/ready") == 503
+    finally:
+        worker.stopping.clear()
         server.shutdown()
         server.server_close()
