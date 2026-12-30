@@ -312,11 +312,12 @@ response header and a body like:
 #### Idempotent retry
 
 `Idempotency-Key` is optional. When you send one (1-255 letters, digits,
-`.`, `_`, `:` or `-`), repeating the request with the same key does not
-create a second event: the API returns `200 OK` with the original event,
-including its original `id` and `request_id`, even if the repeated body
-differs. Use a stable key per logical event so client retries are safe. A
-malformed key is rejected with `422` and:
+`.`, `_`, `:` or `-`), repeating the request with the same key and an
+equivalent `event_type` and JSON `payload` (object key ordering is ignored)
+returns `200 OK` with the original event, including its original `id` and
+`request_id`. Reusing the same key with a different `event_type` or `payload`
+returns `409 Conflict` without modifying the stored event or echoing payload
+contents. A malformed key is rejected with `422` and:
 
 ```json
 {
@@ -440,6 +441,8 @@ target. Destination registration and fan-out are not implemented yet.
 | `RELAYGRID_CORS_ORIGINS` | `http://localhost:3000` | comma-separated origins | API browser origins |
 | `MAX_EVENT_PAYLOAD_BYTES` | `1048576` | integer `>= 1024` | API ingestion size limit |
 | `DELIVERY_URL` | `http://127.0.0.1:8001/webhooks/test` | `http://` or `https://` URL | Worker single delivery target |
+| `ALLOW_INSECURE_HTTP_DESTINATIONS` | `false` | boolean (`true`/`false`) | Allow `http://` outbound delivery targets (local dev only) |
+| `DELIVERY_ALLOWED_HOSTS` | empty | comma-separated `host`, `host:port`, IP, or CIDR | Explicit allowlist bypassing private-IP SSRF blocks |
 | `DELIVERY_TIMEOUT_SECONDS` | `10` | finite number `>= 0.1` | Worker HTTP timeout |
 | `DELIVERY_MAX_RESPONSE_BYTES` | `65536` | integer `>= 0` | Worker response drain cap (bytes) |
 | `PROCESSING_LEASE_SECONDS` | `60` | finite number `>= DELIVERY_TIMEOUT_SECONDS + 1` | Worker claim lease |
@@ -560,7 +563,9 @@ Exactly-once HTTP delivery is not guaranteed.
 
 Worker claims use PostgreSQL row locks and a processing lease. Retryable network
 failures and HTTP `408`, `425`, `429`, and `5xx` responses use exponential
-backoff with jitter. Other non-`2xx` responses are treated as permanent
+backoff with jitter, honoring valid upstream `Retry-After` headers (delay-seconds
+or HTTP-date, capped by `RETRY_AFTER_MAX_SECONDS`, default `86400`s) when later
+than the computed backoff. Other non-`2xx` responses are treated as permanent
 failures. A worker crash after the receiver accepted an HTTP request but before
 RelayGrid committed the result can cause a duplicate attempt.
 
@@ -642,7 +647,7 @@ All labels are strictly bounded. Event IDs, request IDs, destination URLs, paylo
 
 | Metric | Type | Unit | Labels | Description |
 |---|---|---|---|---|
-| `relaygrid_events_ingested_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `rejected`, `error`) | Event ingestion requests by outcome |
+| `relaygrid_events_ingested_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `conflict`, `rejected`, `error`) | Event ingestion requests by outcome |
 | `relaygrid_events_replayed_total` | Counter | events | `outcome` (`accepted`, `not_found`) | Event replay requests by outcome |
 | `relaygrid_http_requests_total` | Counter | requests | `method`, `route`, `status_code` | Total API HTTP requests using FastAPI route templates (`unmatched` for unknown paths) |
 | `relaygrid_http_request_duration_seconds` | Histogram | seconds | `method`, `route` | API HTTP request latency |
