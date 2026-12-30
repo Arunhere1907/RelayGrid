@@ -1,7 +1,7 @@
 from uuid import UUID
 
 import pytest
-from fastapi import HTTPException, Response
+from fastapi import Response
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request
