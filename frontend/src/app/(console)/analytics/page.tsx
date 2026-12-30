@@ -1,3 +1,5 @@
-import { AnalyticsPage } from "@/components/dashboard-pages";
+import { AnalyticsView } from "@/components/features/analytics-view";
 
-export default function Page() { return <AnalyticsPage />; }
+export default function AnalyticsPage() {
+  return <AnalyticsView />;
+}

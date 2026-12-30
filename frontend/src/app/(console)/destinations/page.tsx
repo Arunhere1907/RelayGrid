@@ -1,3 +1,5 @@
-import { DestinationsPage } from "@/components/dashboard-pages";
+import { DestinationsView } from "@/components/features/destinations-view";
 
-export default function Page() { return <DestinationsPage />; }
+export default function DestinationsPage() {
+  return <DestinationsView />;
+}

@@ -1,0 +1,18 @@
+# Local Prometheus scrape configuration for RelayGrid.
+# Scrape endpoints are intended for trusted/internal networks only.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: relaygrid-api
+    metrics_path: /metrics
+    static_configs:
+      # Use "host.docker.internal:8001" if Prometheus runs in Docker against a local API process.
+      - targets: ["api:8000"]
+
+  - job_name: relaygrid-worker
+    metrics_path: /metrics
+    static_configs:
+      # Use "host.docker.internal:9000" if Prometheus runs in Docker against a local worker process.
+      - targets: ["worker:9000"]

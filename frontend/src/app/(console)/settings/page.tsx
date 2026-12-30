@@ -1,3 +1,5 @@
-import { SettingsPage } from "@/components/dashboard-pages";
+import { SettingsView } from "@/components/features/settings-view";
 
-export default function Page() { return <SettingsPage />; }
+export default function SettingsPage() {
+  return <SettingsView />;
+}

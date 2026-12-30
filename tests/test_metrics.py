@@ -24,6 +24,7 @@ def client(database, monkeypatch):
             yield db
 
     monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
+    monkeypatch.setenv("RELAYGRID_AUTH_DISABLED", "true")
     monkeypatch.delenv("METRICS_ENABLED", raising=False)
     monkeypatch.setitem(receiver.app.dependency_overrides, receiver.get_db, get_test_db)
     with TestClient(receiver.app) as test_client:
@@ -161,6 +162,58 @@ def test_worker_lease_reclaim_records_interrupted_and_reclaimed_metrics(database
     assert len(claimed) == 1
     assert sample_value("relaygrid_delivery_attempts_total", {"outcome": "interrupted"}) == before_interrupted + 1
     assert sample_value("relaygrid_worker_events_claimed_total", {"claim_type": "reclaimed"}) == before_reclaimed + 1
+
+
+def test_exhaustion_on_reclaim_uses_exhausted_metric_not_delivery_failed(database, monkeypatch):
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    monkeypatch.setattr(worker, "PROCESSING_LEASE", 5)
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 1)
+
+    with database() as db:
+        stale = Event(
+            event_type="test.exhausted",
+            payload={},
+            status="processing",
+            attempts=1,
+            processing_started_at=datetime.now(timezone.utc) - timedelta(seconds=10),
+            next_attempt_at=datetime.now(timezone.utc) + timedelta(minutes=1),
+        )
+        db.add(stale)
+        db.flush()
+        db.add(DeliveryAttempt(event_id=stale.id, attempt_number=1, status="processing"))
+        db.commit()
+
+    before_failed = sample_value("relaygrid_delivery_attempts_total", {"outcome": "failed"})
+    before_exhausted = sample_value("relaygrid_events_exhausted_total")
+    before_interrupted = sample_value("relaygrid_delivery_attempts_total", {"outcome": "interrupted"})
+
+    assert worker.claim_events() == []
+    assert sample_value("relaygrid_delivery_attempts_total", {"outcome": "failed"}) == before_failed
+    assert sample_value("relaygrid_events_exhausted_total") == before_exhausted + 1
+    assert sample_value("relaygrid_delivery_attempts_total", {"outcome": "interrupted"}) == before_interrupted + 1
+
+
+def test_claim_commit_failure_does_not_increment_metrics(database, monkeypatch):
+    from sqlalchemy import event
+
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    with database() as db:
+        db.add(Event(event_type="test.rollback", payload={}))
+        db.commit()
+
+    before_fresh = sample_value("relaygrid_worker_events_claimed_total", {"claim_type": "fresh"})
+
+    def fail_commit(_session):
+        raise RuntimeError("simulated commit failure")
+
+    event.listen(database, "before_commit", fail_commit)
+    try:
+        with pytest.raises(RuntimeError, match="simulated commit failure"):
+            worker.claim_events()
+    finally:
+        event.remove(database, "before_commit", fail_commit)
+
+    assert sample_value("relaygrid_worker_events_claimed_total", {"claim_type": "fresh"}) == before_fresh
 
 
 def test_worker_delivery_task_exception_increments_delivery_errors(monkeypatch):

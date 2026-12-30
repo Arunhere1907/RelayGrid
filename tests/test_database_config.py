@@ -16,3 +16,13 @@ def test_postgres_url_sets_bounded_timeout_args(monkeypatch):
         "connect_timeout": 7,
         "options": "-c statement_timeout=15000 -c lock_timeout=2500",
     }
+
+
+def test_postgres_url_options_are_preserved_with_timeout_args():
+    args = build_engine_connect_args(
+        "postgresql+psycopg://relaygrid:secret@localhost:5432/relaygrid"
+        "?options=-csearch_path%3Drelaygrid_test"
+    )
+    assert args["options"] == (
+        "-csearch_path=relaygrid_test -c statement_timeout=30000 -c lock_timeout=5000"
+    )

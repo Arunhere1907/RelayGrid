@@ -1,0 +1,132 @@
+# Hardened self-hosted production Docker Compose stack for RelayGrid.
+# Place behind a TLS-terminating reverse proxy (e.g., Caddy, Nginx, or Traefik)
+# that routes https://api.yourdomain.example -> http://127.0.0.1:8000.
+#
+# Usage:
+#   cp infrastructure/production/.env.production.example infrastructure/production/.env.production
+#   docker compose -f infrastructure/production/docker-compose.prod.yml \
+#     --env-file infrastructure/production/.env.production up -d --build
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-relaygrid}
+      POSTGRES_USER: ${POSTGRES_USER:-relaygrid}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in production}
+    # Bound strictly to loopback; never expose PostgreSQL to the public internet.
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - relaygrid_prod_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-relaygrid} -d ${POSTGRES_DB:-relaygrid}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  migrate:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.db.migrate"]
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      DATABASE_HOST: postgres
+      DATABASE_PORT: 5432
+      DATABASE_NAME: ${POSTGRES_DB:-relaygrid}
+      DATABASE_USER: ${POSTGRES_USER:-relaygrid}
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in production}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command: ["uvicorn", "app.receiver.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      DATABASE_HOST: postgres
+      DATABASE_PORT: 5432
+      DATABASE_NAME: ${POSTGRES_DB:-relaygrid}
+      DATABASE_USER: ${POSTGRES_USER:-relaygrid}
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in production}
+      RELAYGRID_API_KEY: ${RELAYGRID_API_KEY:?RELAYGRID_API_KEY is required in production}
+      RELAYGRID_AUTH_DISABLED: "false"
+      ENABLE_TEST_WEBHOOK: "false"
+      RELAYGRID_CORS_ORIGINS: ${RELAYGRID_CORS_ORIGINS:?RELAYGRID_CORS_ORIGINS is required in production}
+      MAX_EVENT_PAYLOAD_BYTES: ${MAX_EVENT_PAYLOAD_BYTES:-1048576}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+      OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_traceidratio}
+      OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-0.1}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # Bound to loopback for the local TLS reverse proxy.
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  worker:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.worker.main"]
+    restart: unless-stopped
+    stop_grace_period: ${WORKER_STOP_GRACE_PERIOD:-30s}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      DATABASE_HOST: postgres
+      DATABASE_PORT: 5432
+      DATABASE_NAME: ${POSTGRES_DB:-relaygrid}
+      DATABASE_USER: ${POSTGRES_USER:-relaygrid}
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in production}
+      DELIVERY_URL: ${DELIVERY_URL:?DELIVERY_URL is required in production}
+      DELIVERY_TIMEOUT_SECONDS: ${DELIVERY_TIMEOUT_SECONDS:-10}
+      PROCESSING_LEASE_SECONDS: ${PROCESSING_LEASE_SECONDS:-60}
+      MAX_DELIVERY_ATTEMPTS: ${MAX_DELIVERY_ATTEMPTS:-5}
+      WORKER_BATCH_SIZE: ${WORKER_BATCH_SIZE:-10}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+      WORKER_POLL_INTERVAL: ${WORKER_POLL_INTERVAL:-2}
+      RETRY_BACKOFF_BASE_SECONDS: ${RETRY_BACKOFF_BASE_SECONDS:-2}
+      RETRY_BACKOFF_MAX_SECONDS: ${RETRY_BACKOFF_MAX_SECONDS:-300}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      WORKER_METRICS_HOST: 127.0.0.1
+      WORKER_METRICS_PORT: ${WORKER_METRICS_PORT:-9000}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+
+volumes:
+  relaygrid_prod_data:
