@@ -620,7 +620,7 @@ RelayGrid exposes Prometheus-compatible text metrics (`text/plain; version=0.0.4
 | Process | Default Local URL | Container Address | Configuration |
 |---|---|---|---|
 | API (`app.receiver.main`) | `http://127.0.0.1:8001/metrics` | `http://api:8000/metrics` | `METRICS_ENABLED` (`true` by default; `false` returns `404`) |
-| Worker (`app.worker.main`) | `http://127.0.0.1:9000/metrics` | `http://worker:9000/metrics` | `METRICS_ENABLED`, `WORKER_METRICS_HOST` (`127.0.0.1` local, `0.0.0.0` in Compose), `WORKER_METRICS_PORT` (`9000` by default; `0` disables the server) |
+| Worker (`app.worker.main`) | `http://127.0.0.1:9000/metrics` | `http://worker:9000/metrics` | `METRICS_ENABLED`, `WORKER_METRICS_HOST` (`127.0.0.1` local, `0.0.0.0` in Compose), `WORKER_METRICS_PORT` (`9000` by default; `0` disables the server), `QUEUE_METRICS_REFRESH_SECONDS` (`15` by default) |
 
 Both `/metrics` endpoints are unauthenticated, including when `RELAYGRID_API_KEY` protects the API routes. Expose them only on trusted or internal networks; the Compose host bindings default to loopback, while the worker endpoint is also reachable by containers on the Compose network. Restrict access with network policy, firewall rules, or a private scrape network when deploying outside this local setup.
 
@@ -651,6 +651,11 @@ All labels are strictly bounded. Event IDs, request IDs, destination URLs, paylo
 | `relaygrid_events_exhausted_total` | Counter | events | — | Events marked `failed` after exhausting delivery attempts during lease recovery |
 | `relaygrid_delivery_duration_seconds` | Histogram | seconds | `outcome` (`delivered`, `retry_scheduled`, `failed`) | Outbound webhook delivery latency |
 | `relaygrid_worker_delivery_errors_total` | Counter | errors | — | Unexpected exceptions raised by worker delivery tasks |
+| `relaygrid_queue_events` | Gauge | events | `status` (`pending`, `retry_scheduled`, `processing`, `failed`) | Current queue depth by event state |
+| `relaygrid_queue_oldest_due_age_seconds` | Gauge | seconds | `status` (`pending`, `retry_scheduled`, `processing`, `failed`) | Age of the oldest due pending or scheduled retry event per status; zero when none is due |
+| `relaygrid_expired_leases_count` | Gauge | events | — | Processing events older than `PROCESSING_LEASE_SECONDS` |
+
+Queue gauges are refreshed by worker replicas at most once per `QUEUE_METRICS_REFRESH_SECONDS`; `/metrics` reads the cached values and does not query PostgreSQL. Replicas report the same shared queue independently, so aggregate with `max()` rather than `sum()` when scraping multiple workers. Failed refreshes retain the last successful values.
 
 ## Contributing
 

@@ -56,6 +56,7 @@ class WorkerSettings:
     retry_backoff_max_seconds: float = 300.0
     metrics_host: str = "127.0.0.1"
     metrics_port: int = 9000
+    queue_metrics_refresh_seconds: float = 15.0
 
 
 @dataclass(frozen=True)
@@ -250,6 +251,9 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
         retry_backoff_max_seconds=retry_max,
         metrics_host=_parse_non_empty_str(env, "WORKER_METRICS_HOST", "127.0.0.1"),
         metrics_port=_parse_int(env, "WORKER_METRICS_PORT", 9000, min_value=0, max_value=65535),
+        queue_metrics_refresh_seconds=_parse_float(
+            env, "QUEUE_METRICS_REFRESH_SECONDS", 15.0, min_value=0.1
+        ),
     )
 
 
