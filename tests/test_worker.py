@@ -73,7 +73,8 @@ def test_permanent_failure_dead_letters_event(database, monkeypatch):
     with httpx.Client(transport=transport) as client:
         worker.deliver_event(*claimed[0], client=client)
     with database() as db:
-        assert db.get(Event, event_id).status == "failed"
+        event = db.get(Event, event_id)
+        assert event.status == "failed"
         attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
         assert attempt.status == "failed"
         assert attempt.response_status == 400
@@ -90,7 +91,8 @@ def test_retryable_failure_at_attempt_limit_dead_letters_event(database, monkeyp
     with httpx.Client(transport=transport) as client:
         worker.deliver_event(*claimed[0], client=client)
     with database() as db:
-        assert db.get(Event, event_id).status == "failed"
+        event = db.get(Event, event_id)
+        assert event.status == "failed"
         attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
         assert attempt.status == "failed"
         assert attempt.response_status == 503
