@@ -120,12 +120,41 @@ def test_exhausted_event_after_worker_crash_becomes_failed(database, monkeypatch
         database,
         status="processing",
         attempts=1,
+        next_attempt_at=datetime.now(timezone.utc) + timedelta(minutes=5),
         processing_started_at=datetime.now(timezone.utc) - timedelta(seconds=10),
     )
     claimed = worker.claim_events()
     assert claimed == []
     with database() as db:
-        assert db.get(Event, event_id).status == "failed"
+        event = db.get(Event, event_id)
+        assert event.status == "failed"
+        assert event.processing_started_at is None
+        assert event.next_attempt_at is None
+
+
+def test_reclaim_interrupts_all_stale_processing_attempts(database, monkeypatch):
+    monkeypatch.setattr(worker, "PROCESSING_LEASE", 5)
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 4)
+    old = datetime.now(timezone.utc) - timedelta(seconds=30)
+    event_id = make_event(database, status="processing", attempts=2, processing_started_at=old)
+    with database() as db:
+        db.add_all(
+            [
+                DeliveryAttempt(event_id=event_id, attempt_number=1, status="processing", started_at=old),
+                DeliveryAttempt(event_id=event_id, attempt_number=2, status="processing", started_at=old),
+            ]
+        )
+        db.commit()
+
+    claimed = worker.claim_events()
+    assert len(claimed) == 1
+    with database() as db:
+        attempts = db.scalars(
+            select(DeliveryAttempt)
+            .where(DeliveryAttempt.event_id == event_id)
+            .order_by(DeliveryAttempt.attempt_number)
+        ).all()
+        assert [attempt.status for attempt in attempts] == ["interrupted", "interrupted", "processing"]
 
 
 def test_retry_scheduled_event_is_claimed_when_due(database, monkeypatch):

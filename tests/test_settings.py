@@ -1,0 +1,261 @@
+from pathlib import Path
+
+import pytest
+
+from app.settings import SettingsError, load_settings
+
+
+def _base_env(**overrides: str) -> dict[str, str]:
+    env = {"DATABASE_URL": "sqlite://"}
+    env.update(overrides)
+    return env
+
+
+def test_defaults_with_database_url():
+    settings = load_settings(env=_base_env())
+
+    assert settings.database.url == "sqlite://"
+    assert settings.database.pool_size == 5
+    assert settings.database.max_overflow == 10
+    assert settings.database.pool_recycle_seconds == 1800
+
+    assert settings.api.api_key is None
+    assert settings.api.cors_origins == ("http://localhost:3000", "http://127.0.0.1:3000")
+    assert settings.api.max_event_payload_bytes == 1_048_576
+
+    assert settings.worker.delivery_url == "http://127.0.0.1:8001/webhooks/test"
+    assert settings.worker.delivery_timeout_seconds == 10.0
+    assert settings.worker.delivery_max_response_bytes == 65_536
+    assert settings.worker.processing_lease_seconds == 60.0
+    assert settings.worker.max_delivery_attempts == 5
+    assert settings.worker.batch_size == 10
+    assert settings.worker.concurrency == 4
+    assert settings.worker.poll_interval_seconds == 2.0
+    assert settings.worker.retry_backoff_base_seconds == 2.0
+    assert settings.worker.retry_backoff_max_seconds == 300.0
+    assert settings.worker.retry_after_max_seconds == 86_400.0
+    assert settings.worker.metrics_host == "127.0.0.1"
+    assert settings.worker.metrics_port == 9000
+
+    assert settings.log_level == "INFO"
+    assert settings.metrics_enabled is True
+
+
+def test_env_example_preserves_valid_defaults():
+    env_example = Path(__file__).resolve().parents[1] / ".env.example"
+    parsed: dict[str, str] = {}
+    for line in env_example.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        parsed[key.strip()] = value.strip()
+
+    settings = load_settings(env=parsed)
+    assert settings.database.url == parsed["DATABASE_URL"]
+    assert settings.api.api_key is None
+    assert settings.api.cors_origins == ("http://localhost:3000", "http://127.0.0.1:3000")
+    assert settings.api.max_event_payload_bytes == 1_048_576
+    assert settings.worker.batch_size == 10
+    assert settings.worker.concurrency == 4
+    assert settings.worker.max_delivery_attempts == 5
+    assert settings.worker.poll_interval_seconds == 2.0
+    assert settings.worker.delivery_timeout_seconds == 10.0
+    assert settings.worker.delivery_max_response_bytes == 65_536
+    assert settings.worker.processing_lease_seconds == 60.0
+    assert settings.worker.retry_backoff_base_seconds == 2.0
+    assert settings.worker.retry_backoff_max_seconds == 300.0
+    assert settings.worker.retry_after_max_seconds == 86_400.0
+    assert settings.worker.metrics_host == "127.0.0.1"
+    assert settings.worker.metrics_port == 9000
+    assert settings.metrics_enabled is True
+
+
+def test_valid_overrides_and_component_database_config():
+    settings = load_settings(
+        env={
+            "DATABASE_HOST": "db.internal",
+            "DATABASE_PORT": "5433",
+            "DATABASE_NAME": "relaygrid_prod",
+            "DATABASE_USER": "rg_user",
+            "DATABASE_PASSWORD": "super-secret-password",
+            "DB_POOL_SIZE": "12",
+            "DB_MAX_OVERFLOW": "0",
+            "DB_POOL_RECYCLE_SECONDS": "900",
+            "RELAYGRID_API_KEY": "api-secret",
+            "RELAYGRID_CORS_ORIGINS": "https://app.example, http://localhost:3000 ",
+            "MAX_EVENT_PAYLOAD_BYTES": "2048",
+            "DELIVERY_URL": "https://hooks.example/ingest",
+            "DELIVERY_TIMEOUT_SECONDS": "5.5",
+            "DELIVERY_MAX_RESPONSE_BYTES": "0",
+            "PROCESSING_LEASE_SECONDS": "6.5",
+            "MAX_DELIVERY_ATTEMPTS": "8",
+            "WORKER_BATCH_SIZE": "25",
+            "WORKER_CONCURRENCY": "8",
+            "WORKER_POLL_INTERVAL": "0.5",
+            "RETRY_BACKOFF_BASE_SECONDS": "1.5",
+            "RETRY_BACKOFF_MAX_SECONDS": "1.5",
+            "RETRY_AFTER_MAX_SECONDS": "3600",
+            "WORKER_METRICS_HOST": "0.0.0.0",
+            "WORKER_METRICS_PORT": "0",
+            "LOG_LEVEL": "debug",
+            "METRICS_ENABLED": "off",
+        }
+    )
+
+    assert settings.database.url == "postgresql+psycopg://rg_user:super-secret-password@db.internal:5433/relaygrid_prod"
+    assert settings.database.pool_size == 12
+    assert settings.database.max_overflow == 0
+    assert settings.database.pool_recycle_seconds == 900
+    assert settings.api.api_key == "api-secret"
+    assert settings.api.cors_origins == ("https://app.example", "http://localhost:3000")
+    assert settings.api.max_event_payload_bytes == 2048
+    assert settings.worker.delivery_url == "https://hooks.example/ingest"
+    assert settings.worker.delivery_timeout_seconds == 5.5
+    assert settings.worker.delivery_max_response_bytes == 0
+    assert settings.worker.processing_lease_seconds == 6.5
+    assert settings.worker.max_delivery_attempts == 8
+    assert settings.worker.batch_size == 25
+    assert settings.worker.concurrency == 8
+    assert settings.worker.poll_interval_seconds == 0.5
+    assert settings.worker.retry_backoff_base_seconds == 1.5
+    assert settings.worker.retry_backoff_max_seconds == 1.5
+    assert settings.worker.retry_after_max_seconds == 3600.0
+    assert settings.worker.metrics_host == "0.0.0.0"
+    assert settings.worker.metrics_port == 0
+    assert settings.log_level == "DEBUG"
+    assert settings.metrics_enabled is False
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {},
+        {"DATABASE_HOST": "localhost"},
+        {"DATABASE_PASSWORD": "do-not-leak-password"},
+        {"DATABASE_URL": "   "},
+    ],
+)
+def test_missing_database_configuration_fails_with_setting_names_and_no_secrets(env):
+    with pytest.raises(SettingsError) as exc_info:
+        load_settings(env=env)
+    message = str(exc_info.value)
+    assert "DATABASE_URL" in message
+    assert "DATABASE_HOST" in message
+    assert "DATABASE_PASSWORD" in message
+    assert "do-not-leak-password" not in message
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("DATABASE_PORT", "abc"),
+        ("DATABASE_PORT", ""),
+        ("DB_POOL_SIZE", "1.5"),
+        ("DB_MAX_OVERFLOW", "none"),
+        ("DB_POOL_RECYCLE_SECONDS", "ten"),
+        ("MAX_EVENT_PAYLOAD_BYTES", "1MB"),
+        ("WORKER_BATCH_SIZE", "ten"),
+        ("WORKER_CONCURRENCY", ""),
+        ("MAX_DELIVERY_ATTEMPTS", "five"),
+        ("WORKER_POLL_INTERVAL", "fast"),
+        ("WORKER_POLL_INTERVAL", "nan"),
+        ("DELIVERY_TIMEOUT_SECONDS", "inf"),
+        ("DELIVERY_MAX_RESPONSE_BYTES", "64kb"),
+        ("PROCESSING_LEASE_SECONDS", "one-minute"),
+        ("RETRY_BACKOFF_BASE_SECONDS", "two"),
+        ("RETRY_BACKOFF_MAX_SECONDS", "-inf"),
+        ("RETRY_AFTER_MAX_SECONDS", "later"),
+        ("WORKER_METRICS_PORT", "http"),
+    ],
+)
+def test_invalid_numeric_types_fail_with_setting_name(key, value):
+    with pytest.raises(SettingsError) as exc_info:
+        load_settings(env=_base_env(**{key: value}))
+    assert key in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_setting"),
+    [
+        ({"DATABASE_PORT": "0"}, "DATABASE_PORT"),
+        ({"DATABASE_PORT": "65536"}, "DATABASE_PORT"),
+        ({"DB_POOL_SIZE": "0"}, "DB_POOL_SIZE"),
+        ({"DB_MAX_OVERFLOW": "-1"}, "DB_MAX_OVERFLOW"),
+        ({"DB_POOL_RECYCLE_SECONDS": "-1"}, "DB_POOL_RECYCLE_SECONDS"),
+        ({"MAX_EVENT_PAYLOAD_BYTES": "1023"}, "MAX_EVENT_PAYLOAD_BYTES"),
+        ({"WORKER_BATCH_SIZE": "0"}, "WORKER_BATCH_SIZE"),
+        ({"WORKER_CONCURRENCY": "0"}, "WORKER_CONCURRENCY"),
+        ({"MAX_DELIVERY_ATTEMPTS": "0"}, "MAX_DELIVERY_ATTEMPTS"),
+        ({"WORKER_POLL_INTERVAL": "0.05"}, "WORKER_POLL_INTERVAL"),
+        ({"DELIVERY_TIMEOUT_SECONDS": "0"}, "DELIVERY_TIMEOUT_SECONDS"),
+        ({"DELIVERY_MAX_RESPONSE_BYTES": "-1"}, "DELIVERY_MAX_RESPONSE_BYTES"),
+        (
+            {"DELIVERY_TIMEOUT_SECONDS": "10", "PROCESSING_LEASE_SECONDS": "10"},
+            "PROCESSING_LEASE_SECONDS",
+        ),
+        ({"RETRY_BACKOFF_BASE_SECONDS": "0.05"}, "RETRY_BACKOFF_BASE_SECONDS"),
+        ({"RETRY_AFTER_MAX_SECONDS": "-1"}, "RETRY_AFTER_MAX_SECONDS"),
+        (
+            {"RETRY_BACKOFF_BASE_SECONDS": "10", "RETRY_BACKOFF_MAX_SECONDS": "5"},
+            "RETRY_BACKOFF_MAX_SECONDS",
+        ),
+        ({"WORKER_METRICS_PORT": "-1"}, "WORKER_METRICS_PORT"),
+        ({"WORKER_METRICS_PORT": "65536"}, "WORKER_METRICS_PORT"),
+    ],
+)
+def test_out_of_range_values_fail_instead_of_clamping(overrides, expected_setting):
+    with pytest.raises(SettingsError) as exc_info:
+        load_settings(env=_base_env(**overrides))
+    assert expected_setting in str(exc_info.value)
+
+
+def test_invalid_url_host_log_level_and_bool_fail_without_leaking_secrets():
+    with pytest.raises(SettingsError) as url_err:
+        load_settings(env=_base_env(DELIVERY_URL="ftp://user:secret-token@example.com/hook"))
+    assert "DELIVERY_URL" in str(url_err.value)
+    assert "secret-token" not in str(url_err.value)
+
+    with pytest.raises(SettingsError) as host_err:
+        load_settings(env=_base_env(WORKER_METRICS_HOST="   "))
+    assert "WORKER_METRICS_HOST" in str(host_err.value)
+
+    with pytest.raises(SettingsError) as log_err:
+        load_settings(env=_base_env(LOG_LEVEL="VERBOSE"))
+    assert "LOG_LEVEL" in str(log_err.value)
+
+    with pytest.raises(SettingsError) as bool_err:
+        load_settings(env=_base_env(METRICS_ENABLED="maybe"))
+    assert "METRICS_ENABLED" in str(bool_err.value)
+
+
+def test_load_settings_with_explicit_env_is_isolated_from_os_environ(monkeypatch):
+    monkeypatch.setenv("WORKER_BATCH_SIZE", "not-an-int")
+    monkeypatch.setenv("RELAYGRID_API_KEY", "leaked-key")
+
+    settings = load_settings(env=_base_env())
+    assert settings.worker.batch_size == 10
+    assert settings.api.api_key is None
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        (
+            "postgres://relaygrid:secret@db.internal:5432/relaygrid",
+            "postgresql+psycopg://relaygrid:secret@db.internal:5432/relaygrid",
+        ),
+        (
+            "postgresql://relaygrid:secret@db.internal:5432/relaygrid?sslmode=require",
+            "postgresql+psycopg://relaygrid:secret@db.internal:5432/relaygrid?sslmode=require",
+        ),
+        (
+            "postgresql+psycopg://relaygrid:secret@db.internal:5432/relaygrid",
+            "postgresql+psycopg://relaygrid:secret@db.internal:5432/relaygrid",
+        ),
+        ("sqlite:///./local.db", "sqlite:///./local.db"),
+    ],
+)
+def test_normalize_database_url_for_paas_providers(raw_url, expected):
+    settings = load_settings(env={"DATABASE_URL": raw_url})
+    assert settings.database.url == expected
