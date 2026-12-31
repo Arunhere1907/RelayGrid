@@ -456,6 +456,24 @@ def create_event(
     return schema(event)
 
 
+def _normalize_event_timestamp(value: datetime | None, field_name: str) -> datetime | None:
+    """Require timezone-aware timestamps and normalize them to UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "type": "value_error",
+                    "loc": ["query", field_name],
+                    "msg": "Timezone-aware timestamp required",
+                }
+            ],
+        )
+    return value.astimezone(timezone.utc)
+
+
 @app.get("/v1/events", response_model=EventPage)
 def list_events(
     limit: int = Query(default=50, ge=1, le=200),
@@ -469,6 +487,19 @@ def list_events(
     db: Session = Depends(get_db),
     _: None = Depends(require_api_key),
 ):
+    created_after = _normalize_event_timestamp(created_after, "created_after")
+    created_before = _normalize_event_timestamp(created_before, "created_before")
+    if created_after is not None and created_before is not None and created_after > created_before:
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "type": "value_error",
+                    "loc": ["query"],
+                    "msg": "created_after must not be later than created_before",
+                }
+            ],
+        )
     query = select(Event)
     count_query = select(func.count()).select_from(Event)
     if status:
