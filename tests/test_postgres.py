@@ -1,11 +1,12 @@
 """What SQLite cannot show: the migration, and two workers or requests at the same time."""
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import Barrier, Event as Signal
 from uuid import uuid4
 
 import pytest
-from fastapi import Response
+from fastapi import HTTPException, Response
 from sqlalchemy import create_engine, event, func, inspect, select, text
 from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
@@ -16,6 +17,12 @@ from app.receiver import main as receiver
 from app.worker import main as worker
 
 pytestmark = pytest.mark.postgres
+
+MIGRATIONS = [
+    "0001_durable_delivery.sql",
+    "0002_trace_context.sql",
+    "0005_replay_idempotency.sql",
+]
 
 # The table from before attempts, leases and idempotency keys existed.
 ORIGINAL_EVENTS = """
@@ -73,7 +80,7 @@ def test_migration_can_run_again(postgres, migrate):
     with postgres() as db:
         assert set(db.scalars(select(Event.id))) == ids
         versions = db.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+        assert versions == MIGRATIONS
 
 
 def test_migration_runs_non_idempotent_file_only_once(postgres, migrate, tmp_path):
@@ -102,7 +109,7 @@ def test_migration_adopts_existing_schema_without_reapplying(postgres_url, migra
     assert migrate() == []
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+        assert versions == MIGRATIONS
         assert conn.execute(text("SELECT count(*) FROM events WHERE event_type = 'keep.me'")).scalar_one() == 1
     engine.dispose()
 
@@ -122,7 +129,7 @@ def test_failed_migration_rolls_back_and_is_not_recorded(postgres, migrate, tmp_
     assert "should_roll_back" not in inspect(engine).get_table_names()
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+        assert versions == MIGRATIONS
 
 
 def test_concurrent_migration_runners_serialize_cleanly(postgres_url, migrate, tmp_path):
@@ -292,8 +299,6 @@ def test_postgres_engine_applies_configured_timeouts(postgres_url, monkeypatch):
 
 
 def test_concurrent_same_idempotency_key_with_conflicting_payloads_returns_409(postgres):
-    from fastapi import HTTPException
-
     both_looked = Barrier(2)
     event.listen(postgres, "before_commit", lambda _session: both_looked.wait(10))
     bodies = [
@@ -388,3 +393,67 @@ def test_claim_events_uses_postgres_clock_not_skewed_python_clock(postgres, monk
     assert worker.claim_events() == []
     with postgres() as db:
         assert db.get(Event, event_id).status == "processing"
+
+
+def test_retry_matches_what_jsonb_returns(postgres):
+    """JSONB returns -0.0 as 0.0 and 1e16 as an integer."""
+
+    def post(key, payload):
+        body = receiver.EventCreate(event_type="order.created", payload=payload)
+        request = Request({"type": "http", "method": "POST", "path": "/v1/events", "headers": []})
+        response = Response(status_code=202)
+        with postgres() as db:
+            try:
+                receiver.create_event(body, request, response, idempotency_key=key, db=db, _=None)
+            except HTTPException as exc:
+                return exc.status_code
+        return response.status_code
+
+    for key, raw in (
+        ("exponent", '{"amount": 1e2}'),
+        ("zero", '{"zero": -0.0}'),
+        ("large", '{"large": 1e16}'),
+        ("inexact", '{"large": 1e23}'),
+        ("flag", '{"flag": true}'),
+    ):
+        assert [post(key, json.loads(raw)) for _ in range(2)] == [202, 200], raw
+    assert post("flag", {"flag": 1}) == 409
+    assert post("exponent", {"amount": 100}) == 200
+
+
+def replay_at_once(postgres, event_ids, key):
+    """Replay with one key in two requests that both look before either commits."""
+    both_looked = Barrier(2)
+    event.listen(postgres, "before_commit", lambda _session: both_looked.wait(10))
+
+    def post(event_id):
+        response = Response(status_code=202)
+        request = Request({"type": "http", "method": "POST", "path": "/replay", "headers": []})
+        with postgres() as db:
+            try:
+                stored = receiver.replay_event(event_id, request, response, db, None, key)
+            except HTTPException as exc:
+                return exc.status_code, None
+        return response.status_code, stored.id
+
+    with ThreadPoolExecutor(2) as pool:
+        return list(pool.map(post, event_ids))
+
+
+def test_two_replays_with_one_key_store_one_event(postgres):
+    (event_id,) = add_events(postgres, 1)
+
+    (first_code, first), (second_code, second) = replay_at_once(postgres, [event_id] * 2, "replay-1")
+
+    assert sorted((first_code, second_code)) == [200, 202]
+    assert first == second != event_id
+    with postgres() as db:
+        assert db.scalar(select(func.count()).select_from(Event)) == 2
+
+
+def test_two_replays_of_different_events_with_one_key_conflict(postgres):
+    results = replay_at_once(postgres, add_events(postgres, 2), "replay-1")
+
+    assert sorted(code for code, _ in results) == [202, 409]
+    with postgres() as db:
+        assert db.scalar(select(func.count()).select_from(Event)) == 3

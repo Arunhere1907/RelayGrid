@@ -29,6 +29,9 @@ class Event(Base):
     request_id = mapped_column(String(64), nullable=True, index=True)
     processing_started_at = mapped_column(DateTime(timezone=True), nullable=True)
     traceparent = mapped_column(String(55), nullable=True)
+    # Only set on replays that were requested with an Idempotency-Key.
+    replay_idempotency_key = mapped_column(String(255), nullable=True, unique=True)
+    replay_source_id = mapped_column(Uuid(as_uuid=True), nullable=True)
 
 
 class DeliveryAttempt(Base):

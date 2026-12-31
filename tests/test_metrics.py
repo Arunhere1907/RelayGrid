@@ -1,6 +1,8 @@
 import http.client
 import socket
 import logging
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -372,3 +374,32 @@ def test_worker_metrics_server_serves_and_stops_cleanly(monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ingestion_outcomes_exist_at_startup():
+    """In a process of its own, because other tests in this one already count events."""
+    script = "from app.metrics import render_metrics; print(render_metrics()[0].decode())"
+    output = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    ).stdout
+
+    for outcome in ("accepted", "duplicate", "conflict", "rejected", "error"):
+        assert f'relaygrid_events_ingested_total{{outcome="{outcome}"}} 0.0' in output
+
+
+def test_replay_metrics_count_duplicates_and_conflicts(client):
+    def counts():
+        return [
+            sample_value("relaygrid_events_replayed_total", {"outcome": outcome})
+            for outcome in ("accepted", "duplicate", "conflict", "rejected")
+        ]
+
+    first, second = (
+        client.post("/v1/events", json={"event_type": "test", "payload": {}}).json()["id"]
+        for _ in range(2)
+    )
+    before = counts()
+    for event_id, key in ((first, "k"), (first, "k"), (second, "k"), (first, "bad key")):
+        client.post(f"/v1/events/{event_id}/replay", headers={"Idempotency-Key": key})
+
+    assert [after - start for after, start in zip(counts(), before)] == [1, 1, 1, 1]

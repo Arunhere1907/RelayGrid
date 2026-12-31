@@ -191,7 +191,7 @@ Returns `200 OK` with an array of `AttemptResponse` records ordered by `attempt_
 
 #### Replay an event (`POST /v1/events/{event_id}/replay`)
 
-Replay creates a **new** event with a new `id` and `request_id` using the original `event_type` and `payload`. It does **not** reuse the original `Idempotency-Key`.
+Replay creates a **new** event with a new `id` and `request_id` using the original `event_type` and `payload`. It does **not** reuse the original `Idempotency-Key`. Send an `Idempotency-Key` of its own to make the replay safe to retry.
 
 ```bash
 curl -i -X POST http://127.0.0.1:8001/v1/events/550e8400-e29b-41d4-a716-446655440000/replay
@@ -247,8 +247,9 @@ Returns `202 Accepted` with the newly created `EventResponse`:
 | `GET` | `/v1/events/{event_id}/attempts` | Inspect delivery attempt history |
 | `POST` | `/v1/events/{event_id}/replay` | Create a new event using the original type and payload |
 
-`POST /v1/events` accepts the optional `Idempotency-Key` header. Repeating a
-key returns the original event. Requests return `202 Accepted` when persisted
+`POST /v1/events` and `POST /v1/events/{event_id}/replay` accept the optional
+`Idempotency-Key` header. Repeating a key returns the event that it created
+first. The two endpoints keep their keys apart. Requests return `202 Accepted` when persisted
 and `200 OK` for a duplicate key. Responses include an `X-Request-ID` header.
 
 When `RELAYGRID_API_KEY` is set, `/v1` endpoints require the matching
@@ -313,8 +314,9 @@ response header and a body like:
 
 `Idempotency-Key` is optional. When you send one (1-255 letters, digits,
 `.`, `_`, `:` or `-`), repeating the request with the same key and an
-equivalent `event_type` and JSON `payload` (object key ordering is ignored)
-returns `200 OK` with the original event, including its original `id` and
+equivalent `event_type` and JSON `payload` (object key ordering is ignored,
+and numbers are compared by value: `100`, `100.0` and `1e2` are equal, and so
+are `0` and `-0.0`, while `true` and `1` are not) returns `200 OK` with the original event, including its original `id` and
 `request_id`. Reusing the same key with a different `event_type` or `payload`
 returns `409 Conflict` without modifying the stored event or echoing payload
 contents. A malformed key is rejected with `422` and:
@@ -403,6 +405,13 @@ and a fresh `request_id` (also returned in the `X-Request-ID` header). The
 new event does not reuse the original event's idempotency key, and the
 original event is left unchanged. An unknown id returns `404` with
 `{"detail": "Event not found"}`.
+
+Without an `Idempotency-Key`, every call creates another event. With one,
+repeating the replay returns `200 OK` with the replay event that the first call
+created, even if the original event has been deleted since. Using the same key
+to replay a different event returns `409 Conflict`, and a malformed key `422`.
+Replay keys are separate from the keys of `POST /v1/events`, so the same value
+can be used once for each.
 
 ## Local development
 
@@ -667,7 +676,7 @@ All labels are strictly bounded. Event IDs, request IDs, destination URLs, paylo
 | Metric | Type | Unit | Labels | Description |
 |---|---|---|---|---|
 | `relaygrid_events_ingested_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `conflict`, `rejected`, `error`) | Event ingestion requests by outcome |
-| `relaygrid_events_replayed_total` | Counter | events | `outcome` (`accepted`, `not_found`) | Event replay requests by outcome |
+| `relaygrid_events_replayed_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `conflict`, `rejected`, `not_found`) | Event replay requests by outcome |
 | `relaygrid_http_requests_total` | Counter | requests | `method`, `route`, `status_code` | Total API HTTP requests using FastAPI route templates (`unmatched` for unknown paths) |
 | `relaygrid_http_request_duration_seconds` | Histogram | seconds | `method`, `route` | API HTTP request latency |
 | `relaygrid_worker_events_claimed_total` | Counter | events | `claim_type` (`fresh`, `reclaimed`) | Events claimed by the worker for delivery |
