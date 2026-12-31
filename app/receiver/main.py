@@ -1,3 +1,4 @@
+import base64
 import hmac
 import json
 import logging
@@ -18,7 +19,7 @@ from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import PydanticCustomError
-from sqlalchemy import String, cast, func, or_, select, text
+from sqlalchemy import String, and_, cast, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -295,6 +296,8 @@ class EventPage(BaseModel):
     total: int
     limit: int
     offset: int
+    has_more: bool = False
+    next_cursor: str | None = None
 
 
 class AuditLogResponse(BaseModel):
@@ -535,6 +538,47 @@ def create_event(
     return schema(event)
 
 
+def _normalize_event_timestamp(value: datetime | None, field_name: str) -> datetime | None:
+    """Require timezone-aware timestamps and normalize them to UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "type": "value_error",
+                    "loc": ["query", field_name],
+                    "msg": "Timezone-aware timestamp required",
+                }
+            ],
+        )
+    return value.astimezone(timezone.utc)
+
+
+def _encode_cursor(payload: dict) -> str:
+    raw = json.dumps(payload, sort_keys=True, default=str).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _decode_cursor(token: str) -> dict:
+    try:
+        padded = token + "=" * (-len(token) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode())
+        value = json.loads(raw)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+        ) from exc
+    if not isinstance(value, dict):
+        raise HTTPException(
+            status_code=422,
+            detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+        )
+    return value
+
+
 @app.get("/v1/events", response_model=EventPage)
 def list_events(
     limit: int = Query(default=50, ge=1, le=200),
@@ -545,9 +589,56 @@ def list_events(
     created_after: Annotated[datetime | None, Query()] = None,
     created_before: Annotated[datetime | None, Query()] = None,
     sort: Annotated[Literal["newest", "oldest", "attempts_desc"], Query()] = "newest",
+    cursor: Annotated[str | None, Query()] = None,
     db: Session = Depends(get_db),
     _: None = Depends(require_api_key),
 ):
+    created_after = _normalize_event_timestamp(created_after, "created_after")
+    created_before = _normalize_event_timestamp(created_before, "created_before")
+    if created_after is not None and created_before is not None and created_after > created_before:
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "type": "value_error",
+                    "loc": ["query"],
+                    "msg": "created_after must not be later than created_before",
+                }
+            ],
+        )
+    current_filters = {
+        "status": status,
+        "event_type": event_type,
+        "q": (q.strip() if q and q.strip() else None),
+        "created_after": created_after.isoformat() if created_after is not None else None,
+        "created_before": created_before.isoformat() if created_before is not None else None,
+    }
+
+    cursor_payload = None
+    if cursor is not None:
+        cursor_payload = _decode_cursor(cursor)
+        if cursor_payload.get("v") != 1:
+            raise HTTPException(
+                status_code=422,
+                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+            )
+        if cursor_payload.get("sort") != sort:
+            raise HTTPException(
+                status_code=422,
+                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Cursor does not match sort"}],
+            )
+        cursor_filters = cursor_payload.get("filters")
+        if not isinstance(cursor_filters, dict) or cursor_filters != current_filters:
+            raise HTTPException(
+                status_code=422,
+                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Cursor does not match filters"}],
+            )
+        if not isinstance(cursor_payload.get("last"), dict):
+            raise HTTPException(
+                status_code=422,
+                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+            )
+
     query = select(Event)
     count_query = select(func.count()).select_from(Event)
     if status:
@@ -573,6 +664,41 @@ def list_events(
         query = query.where(Event.created_at <= created_before)
         count_query = count_query.where(Event.created_at <= created_before)
 
+    if cursor_payload is not None:
+        last = cursor_payload["last"]
+        try:
+            if sort in ("newest", "oldest"):
+                last_created = datetime.fromisoformat(last["created_at"])
+                last_id = UUID(last["id"])
+            else:
+                last_attempts = int(last["attempts"])
+                last_created = datetime.fromisoformat(last["created_at"])
+                last_id = UUID(last["id"])
+        except (KeyError, ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+            ) from exc
+
+        if sort == "newest":
+            query = query.where(
+                or_(Event.created_at < last_created, and_(Event.created_at == last_created, Event.id < last_id))
+            )
+        elif sort == "oldest":
+            query = query.where(
+                or_(Event.created_at > last_created, and_(Event.created_at == last_created, Event.id > last_id))
+            )
+        elif sort == "attempts_desc":
+            query = query.where(
+                or_(
+                    Event.attempts < last_attempts,
+                    and_(
+                        Event.attempts == last_attempts,
+                        or_(Event.created_at < last_created, and_(Event.created_at == last_created, Event.id < last_id)),
+                    ),
+                )
+            )
+
     if sort == "oldest":
         ordering = (Event.created_at.asc(), Event.id.asc())
     elif sort == "attempts_desc":
@@ -580,7 +706,27 @@ def list_events(
     else:
         ordering = (Event.created_at.desc(), Event.id.desc())
 
-    items = db.scalars(query.order_by(*ordering).limit(limit).offset(offset)).all()
+    fetch_limit = limit + 1
+    fetch_offset = 0 if cursor_payload is not None else offset
+    rows = db.scalars(query.order_by(*ordering).limit(fetch_limit).offset(fetch_offset)).all()
+    has_more = len(rows) > limit
+    page_rows = list(rows[:limit])
+
+    next_cursor = None
+    if has_more and page_rows:
+        last_event = page_rows[-1]
+        if sort in ("newest", "oldest"):
+            last_payload = {"created_at": last_event.created_at.isoformat(), "id": str(last_event.id)}
+        else:
+            last_payload = {
+                "attempts": last_event.attempts,
+                "created_at": last_event.created_at.isoformat(),
+                "id": str(last_event.id),
+            }
+        next_cursor = _encode_cursor(
+            {"v": 1, "sort": sort, "filters": current_filters, "last": last_payload}
+        )
+
     return EventPage(
         items=[
             EventResponse(
@@ -595,11 +741,13 @@ def list_events(
                 last_error=event.last_error,
                 request_id=event.request_id,
             )
-            for event in items
+            for event in page_rows
         ],
         total=db.scalar(count_query) or 0,
         limit=limit,
         offset=offset,
+        has_more=has_more,
+        next_cursor=next_cursor,
     )
 
 
