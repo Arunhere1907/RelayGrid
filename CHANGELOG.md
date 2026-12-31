@@ -7,6 +7,7 @@ The project is currently under active development.
 ## [Unreleased]
 
 ### Added
+- SHA-256 digest of every event payload, checked on inspection and replay.
 - Initial FastAPI webhook ingestion endpoint.
 - PostgreSQL-backed event persistence.
 - SQLAlchemy database integration.

@@ -56,6 +56,8 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
         adopted.add("0001_durable_delivery.sql")
         if _column_exists(connection, "events", "traceparent") and "0002_trace_context.sql" in available:
             adopted.add("0002_trace_context.sql")
+        if _column_exists(connection, "events", "payload_sha256") and "0003_payload_digest.sql" in available:
+            adopted.add("0003_payload_digest.sql")
 
     if adopted:
         with connection.transaction():

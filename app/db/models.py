@@ -29,6 +29,7 @@ class Event(Base):
     request_id = mapped_column(String(64), nullable=True, index=True)
     processing_started_at = mapped_column(DateTime(timezone=True), nullable=True)
     traceparent = mapped_column(String(55), nullable=True)
+    payload_sha256 = mapped_column(String(64), nullable=True)
 
 
 class DeliveryAttempt(Base):

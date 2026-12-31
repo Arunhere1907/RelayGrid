@@ -73,7 +73,7 @@ def test_migration_can_run_again(postgres, migrate):
     with postgres() as db:
         assert set(db.scalars(select(Event.id))) == ids
         versions = db.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql", "0003_payload_digest.sql"]
 
 
 def test_migration_runs_non_idempotent_file_only_once(postgres, migrate, tmp_path):
@@ -102,7 +102,7 @@ def test_migration_adopts_existing_schema_without_reapplying(postgres_url, migra
     assert migrate() == []
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql", "0003_payload_digest.sql"]
         assert conn.execute(text("SELECT count(*) FROM events WHERE event_type = 'keep.me'")).scalar_one() == 1
     engine.dispose()
 
@@ -122,7 +122,7 @@ def test_failed_migration_rolls_back_and_is_not_recorded(postgres, migrate, tmp_
     assert "should_roll_back" not in inspect(engine).get_table_names()
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
-        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql"]
+        assert versions == ["0001_durable_delivery.sql", "0002_trace_context.sql", "0003_payload_digest.sql"]
 
 
 def test_concurrent_migration_runners_serialize_cleanly(postgres_url, migrate, tmp_path):
