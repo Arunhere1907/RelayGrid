@@ -4,7 +4,7 @@ from random import Random
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.db.models import DeliveryAttempt, Event
 from app.worker import main as worker
@@ -88,6 +88,91 @@ def test_retryable_failure_at_attempt_limit_dead_letters_event(database, monkeyp
         attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
         assert attempt.status == "failed"
         assert attempt.response_status == 503
+
+
+def test_terminal_event_retention_uses_status_specific_age_and_preserves_live_work(database, monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    cutoff = now - timedelta(days=30)
+    old = now - timedelta(days=45)
+    recent = now - timedelta(days=2)
+
+    make_event(database, status="delivered", delivered_at=old)
+    make_event(database, status="delivered", delivered_at=cutoff)
+    failed_by_attempt = make_event(database, status="failed", created_at=now)
+    make_event(database, status="failed", created_at=old)
+    failed_recent_attempt = make_event(database, status="failed", created_at=old)
+    pending = make_event(database, status="pending", created_at=old)
+    retry_scheduled = make_event(database, status="retry_scheduled", created_at=old)
+    processing = make_event(database, status="processing", created_at=old)
+
+    with database() as db:
+        for event_id, completed_at in (
+            (failed_by_attempt, old),
+            (failed_recent_attempt, recent),
+        ):
+            db.add(
+                DeliveryAttempt(
+                    event_id=event_id,
+                    attempt_number=1,
+                    status="failed",
+                    started_at=completed_at - timedelta(seconds=1),
+                    completed_at=completed_at,
+                )
+            )
+        db.commit()
+
+    assert worker.cleanup_terminal_events(now=now, batch_size=20) == 4
+    with database() as db:
+        remaining = set(db.scalars(select(Event.id)))
+        assert remaining == {failed_recent_attempt, pending, retry_scheduled, processing}
+        assert set(db.scalars(select(DeliveryAttempt.event_id))) == {failed_recent_attempt}
+    claimed = worker.claim_events(now=now)
+    assert {event_id for event_id, _attempt_id in claimed} == {pending, retry_scheduled}
+
+
+def test_terminal_event_retention_is_bounded_and_releases_deleted_idempotency_key(database, monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    old = now - timedelta(days=31)
+    retained_id = make_event(
+        database,
+        status="delivered",
+        delivered_at=old - timedelta(days=2),
+        idempotency_key="retention-key",
+    )
+    make_event(database, status="failed", created_at=old)
+    make_event(database, status="delivered", delivered_at=old)
+    with database() as db:
+        db.add(
+            DeliveryAttempt(
+                event_id=retained_id,
+                attempt_number=1,
+                status="delivered",
+                started_at=old - timedelta(seconds=1),
+                completed_at=old,
+            )
+        )
+        db.commit()
+
+    assert worker.cleanup_terminal_events(now=now, batch_size=2) == 2
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(Event)) == 1
+        assert db.scalar(select(func.count()).select_from(DeliveryAttempt)) == 0
+        assert db.get(Event, retained_id) is None
+        replacement = Event(
+            event_type="test.event",
+            payload={"value": 2},
+            idempotency_key="retention-key",
+        )
+        db.add(replacement)
+        db.commit()
+        assert db.get(Event, replacement.id) is not None
+
+
+def test_terminal_event_retention_can_be_disabled(monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 0)
+    assert worker.cleanup_terminal_events() == 0
 
 
 def test_expired_worker_lease_is_reclaimed_with_attempt_history(database, monkeypatch):

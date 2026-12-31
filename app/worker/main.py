@@ -14,7 +14,7 @@ import httpx
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind, StatusCode
 from prometheus_client import start_http_server
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, delete, func, or_, select
 
 from app import telemetry
 from app.delivery.network_policy import NetworkPolicy, SSRFBlockedError, SSRFProtectedTransport
@@ -53,6 +53,9 @@ WORKER_METRICS_HOST = _worker_settings.metrics_host
 WORKER_METRICS_PORT = _worker_settings.metrics_port
 QUEUE_METRICS_REFRESH_SECONDS = _worker_settings.queue_metrics_refresh_seconds
 RETRY_AFTER_MAX_SECONDS = _worker_settings.retry_after_max_seconds
+EVENT_RETENTION_DAYS = _worker_settings.event_retention_days
+EVENT_RETENTION_BATCH_SIZE = _worker_settings.event_retention_batch_size
+EVENT_RETENTION_INTERVAL_SECONDS = _worker_settings.event_retention_interval_seconds
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
@@ -276,6 +279,51 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
     return claimed
 
 
+def cleanup_terminal_events(now: datetime | None = None, batch_size: int | None = None) -> int:
+    """Delete one bounded batch of terminal events past the configured retention age.
+
+    Delivered events age from ``delivered_at``; failed events age from the most
+    recent completed delivery attempt. Legacy terminal rows without those
+    timestamps fall back to ``created_at``. Event row locks with SKIP LOCKED
+    let multiple PostgreSQL workers clean independent batches concurrently.
+    """
+    if EVENT_RETENTION_DAYS <= 0:
+        return 0
+    limit = EVENT_RETENTION_BATCH_SIZE if batch_size is None else batch_size
+    if limit < 1:
+        raise ValueError("batch_size must be at least 1")
+
+    deleted = 0
+    with SessionLocal() as db, db.begin():
+        effective_now = aware_utc(now) if now is not None else _db_now(db)
+        cutoff = effective_now - timedelta(days=EVENT_RETENTION_DAYS)
+        last_completed_at = (
+            select(func.max(DeliveryAttempt.completed_at))
+            .where(DeliveryAttempt.event_id == Event.id)
+            .correlate(Event)
+            .scalar_subquery()
+        )
+        terminal_at = case(
+            (Event.status == "delivered", func.coalesce(Event.delivered_at, Event.created_at)),
+            else_=func.coalesce(last_completed_at, Event.created_at),
+        )
+        candidates = db.scalars(
+            select(Event)
+            .where(Event.status.in_(("delivered", "failed")), terminal_at <= cutoff)
+            .order_by(terminal_at, Event.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        ).all()
+        event_ids = [event.id for event in candidates]
+        if event_ids:
+            # Explicitly remove attempts as well as relying on PostgreSQL's
+            # ON DELETE CASCADE, keeping behavior consistent with SQLite tests.
+            db.execute(delete(DeliveryAttempt).where(DeliveryAttempt.event_id.in_(event_ids)))
+            result = db.execute(delete(Event).where(Event.id.in_(event_ids)))
+            deleted = result.rowcount or 0
+    return deleted
+
+
 def trace_attributes(event: Event) -> dict[str, str | int]:
     return {"relaygrid.event.id": str(event.id), "relaygrid.attempt.number": event.attempts}
 
@@ -429,11 +477,24 @@ def run_worker() -> None:
         extra={"delivery_url": DELIVERY_URL, "max_attempts": MAX_ATTEMPTS, "concurrency": WORKER_CONCURRENCY},
     )
     metrics_server = start_worker_metrics_server()
+    next_retention_cleanup = 0.0
     try:
         with build_delivery_client() as client:
             telemetry.instrument_client(client)
             with ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="relaygrid-delivery") as pool:
                 while not stopping.is_set():
+                    monotonic_now = time.monotonic()
+                    if EVENT_RETENTION_DAYS > 0 and monotonic_now >= next_retention_cleanup:
+                        try:
+                            cleaned = cleanup_terminal_events()
+                            if cleaned:
+                                logger.info("terminal_event_retention_cleanup", extra={"deleted": cleaned})
+                        except Exception as exc:
+                            logger.warning(
+                                "terminal_event_retention_cleanup_failed",
+                                extra={"error": type(exc).__name__},
+                            )
+                        next_retention_cleanup = monotonic_now + EVENT_RETENTION_INTERVAL_SECONDS
                     if metrics_enabled():
                         refresh_queue_metrics()
                     claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))

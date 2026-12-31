@@ -62,6 +62,9 @@ class WorkerSettings:
     metrics_host: str = "127.0.0.1"
     metrics_port: int = 9000
     queue_metrics_refresh_seconds: float = 15.0
+    event_retention_days: int = 30
+    event_retention_batch_size: int = 100
+    event_retention_interval_seconds: float = 60.0
 
 
 @dataclass(frozen=True)
@@ -287,6 +290,15 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
         metrics_port=_parse_int(env, "WORKER_METRICS_PORT", 9000, min_value=0, max_value=65535),
         queue_metrics_refresh_seconds=_parse_float(
             env, "QUEUE_METRICS_REFRESH_SECONDS", 15.0, min_value=0.1
+        ),
+        event_retention_days=_parse_int(
+            env, "EVENT_RETENTION_DAYS", 30, min_value=0, max_value=36500
+        ),
+        event_retention_batch_size=_parse_int(
+            env, "EVENT_RETENTION_BATCH_SIZE", 100, min_value=1, max_value=10_000
+        ),
+        event_retention_interval_seconds=_parse_float(
+            env, "EVENT_RETENTION_INTERVAL_SECONDS", 60.0, min_value=1.0
         ),
     )
 

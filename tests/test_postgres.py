@@ -319,6 +319,51 @@ def test_concurrent_same_idempotency_key_with_conflicting_payloads_returns_409(p
         assert db.scalar(select(func.count()).select_from(Event)) == 1
 
 
+def test_retention_cleanup_deletes_no_more_than_configured_batch(postgres, monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(days=31)
+    add_events(postgres, 5, status="delivered", created_at=now, delivered_at=old)
+
+    assert worker.cleanup_terminal_events(now=now, batch_size=2) == 2
+    with postgres() as db:
+        assert db.scalar(select(func.count()).select_from(Event)) == 3
+
+
+def test_concurrent_retention_workers_delete_each_terminal_event_once(postgres, monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(days=31)
+    ids = add_events(postgres, 60, status="delivered", created_at=now, delivered_at=old)
+    with postgres() as db:
+        db.add_all(
+            [
+                DeliveryAttempt(
+                    event_id=event_id,
+                    attempt_number=1,
+                    status="delivered",
+                    started_at=old - timedelta(seconds=1),
+                    completed_at=old,
+                )
+                for event_id in ids
+            ]
+        )
+        db.commit()
+    start = Barrier(4)
+
+    def clean(_):
+        start.wait(10)
+        return worker.cleanup_terminal_events(now=now, batch_size=20)
+
+    with ThreadPoolExecutor(4) as pool:
+        deleted_per_worker = list(pool.map(clean, range(4)))
+
+    assert sum(deleted_per_worker) == 60
+    with postgres() as db:
+        assert db.scalar(select(func.count()).select_from(Event)) == 0
+        assert db.scalar(select(func.count()).select_from(DeliveryAttempt)) == 0
+
+
 def test_claim_events_uses_postgres_clock_not_skewed_python_clock(postgres, monkeypatch):
     monkeypatch.setattr(worker, "PROCESSING_LEASE", 60)
     with postgres() as db:
