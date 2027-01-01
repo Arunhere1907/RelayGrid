@@ -81,6 +81,18 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
 
     if (
         has_0001
+        and has_audit_logs
+        and _table_exists(connection, "tenants")
+        and _table_exists(connection, "api_credentials")
+        and _table_exists(connection, "data_jobs")
+        and _column_exists(connection, "events", "tenant_id")
+        and _column_exists(connection, "audit_logs", "tenant_id")
+        and "0005_tenant_data_jobs.sql" in available
+    ):
+        adopted.add("0005_tenant_data_jobs.sql")
+
+    if (
+        has_0001
         and _table_exists(connection, "event_schema_versions")
         and _table_exists(connection, "event_schema_activations")
         and _column_exists(connection, "events", "schema_version")
