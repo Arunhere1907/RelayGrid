@@ -123,6 +123,50 @@ def _earliest_claim_winner(
     return assignees[0] if assignees else None
 
 
+
+def handle_issue_opened(
+    client: GitHubClient,
+    cfg: BotConfig,
+    event_payload: dict[str, Any],
+) -> ActionResult:
+    """Show contributors how to claim a newly opened or reopened eligible issue."""
+    action = event_payload.get("action")
+    if action not in {"opened", "reopened"}:
+        return ActionResult(False, "ignored_issue_action", {"action": action})
+
+    issue_stub = event_payload.get("issue") or {}
+    issue_number = issue_stub.get("number")
+    if not issue_number or "pull_request" in issue_stub:
+        return ActionResult(False, "missing_or_non_issue")
+
+    issue = client.get_issue(issue_number)
+    if issue is None or issue.get("state") != "open":
+        return ActionResult(False, "issue_not_open", {"issue": issue_number})
+    if _assignees(issue):
+        return ActionResult(False, "issue_already_assigned", {"issue": issue_number})
+
+    classification = classify_issue(issue, cfg)
+    if not classification.eligible:
+        return ActionResult(False, "issue_not_claimable", {"issue": issue_number})
+
+    comments = client.list_issue_comments(issue_number)
+    if has_marker(comments, event="claim_guide"):
+        return ActionResult(False, "claim_guide_already_posted", {"issue": issue_number})
+
+    marker = format_marker(event="claim_guide")
+    client.create_comment(
+        issue_number,
+        f"{marker}\\n"
+        f"### Interested in contributing?\\n\\n"
+        f"You can request this issue yourself — no need to wait for a maintainer to assign it.\\n\\n"
+        f"- Comment **`/claim`** to request assignment. The bot checks availability and your active-assignment limit.\\n"
+        f"- Comment **`/help`** to see all contributor commands.\\n"
+        f"- Comment **`/status`** to check the issue and your current assignments.\\n\\n"
+        f"Please wait for the bot's assignment confirmation before starting work. If you need to step back later, use **`/unclaim`** so someone else can pick it up.\\n",
+    )
+    return ActionResult(True, "claim_guide_posted", {"issue": issue_number})
+
+
 def handle_issue_comment(
     client: GitHubClient,
     cfg: BotConfig,
