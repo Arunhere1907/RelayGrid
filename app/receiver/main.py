@@ -15,7 +15,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.middleware.cors import CORSMiddleware
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from sqlalchemy import String, and_, cast, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -38,6 +38,12 @@ from app.receiver.errors import (
     install_error_openapi_schema,
     register_error_handlers,
     resolve_request_id,
+)
+from app.receiver.schema_api import (
+    MAX_VERSION,
+    SCHEMA_ID_PATTERN,
+    create_schema_router,
+    validate_against_schema,
 )
 from app.settings import get_settings
 
@@ -239,6 +245,16 @@ class EventCreate(BaseModel):
 
     event_type: str = Field(min_length=1, max_length=255)
     payload: dict[str, Any]
+    schema_id: str | None = Field(default=None, pattern=SCHEMA_ID_PATTERN)
+    schema_version: int | None = Field(default=None, ge=1, le=MAX_VERSION)
+
+    @model_validator(mode="after")
+    def version_needs_schema(self):
+        if self.schema_version is not None and self.schema_id is None:
+            raise PydanticCustomError(
+                "schema_id_required", "schema_version requires schema_id"
+            )
+        return self
 
     @field_validator("payload")
     @classmethod
@@ -276,6 +292,8 @@ class EventResponse(BaseModel):
     next_attempt_at: datetime | None = None
     last_error: str | None = None
     request_id: str | None = None
+    schema_id: str | None = None
+    schema_version: int | None = None
 
 
 class EventPage(BaseModel):
@@ -345,6 +363,9 @@ def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
     return (
         existing.event_type == event_data.event_type
         and canonical_payload(existing.payload) == canonical_payload(event_data.payload)
+        and existing.schema_id == event_data.schema_id
+        # A retry that names no version keeps the one the event was accepted with.
+        and event_data.schema_version in (None, existing.schema_version)
     )
 
 
@@ -418,7 +439,8 @@ def readiness_check(db: Session = Depends(get_db)):
                 text(
                     "SELECT id, event_type, payload, status, attempts, next_attempt_at, "
                     "last_error, created_at, delivered_at, idempotency_key, request_id, "
-                    "processing_started_at, traceparent FROM events LIMIT 1"
+                    "processing_started_at, traceparent, schema_id, schema_version "
+                    "FROM events LIMIT 1"
                 )
             )
             db.execute(
@@ -471,6 +493,8 @@ def create_event(
             next_attempt_at=value.next_attempt_at,
             last_error=value.last_error,
             request_id=value.request_id,
+            schema_id=value.schema_id,
+            schema_version=value.schema_version,
         )
 
     def record_ingestion(outcome: str) -> None:
@@ -496,7 +520,15 @@ def create_event(
             record_ingestion("duplicate")
             return schema(existing)
 
+    schema_version = None
+    if event_data.schema_id is not None:
+        schema_version = validate_against_schema(
+            db, event_data.schema_id, event_data.schema_version, event_data.payload
+        )
+
     event = Event(
+        schema_id=event_data.schema_id,
+        schema_version=schema_version,
         event_type=event_data.event_type,
         payload=event_data.payload,
         idempotency_key=idempotency_key,
@@ -738,6 +770,8 @@ def list_events(
                 next_attempt_at=event.next_attempt_at,
                 last_error=event.last_error,
                 request_id=event.request_id,
+                schema_id=event.schema_id,
+                schema_version=event.schema_version,
             )
             for event in page_rows
         ],
@@ -769,6 +803,8 @@ def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(r
         next_attempt_at=event.next_attempt_at,
         last_error=event.last_error,
         request_id=event.request_id,
+        schema_id=event.schema_id,
+        schema_version=event.schema_version,
     )
 
 
@@ -879,6 +915,9 @@ def replay_event(
         event_type=original.event_type,
         payload=original.payload,
         request_id=request_id,
+        # The payload was validated when it was accepted; keep that record.
+        schema_id=original.schema_id,
+        schema_version=original.schema_version,
     )
     audit_log = make_audit_log(
         action=AuditAction.EVENT_REPLAYED,
@@ -909,6 +948,8 @@ def replay_event(
         next_attempt_at=replay.next_attempt_at,
         last_error=replay.last_error,
         request_id=replay.request_id,
+        schema_id=replay.schema_id,
+        schema_version=replay.schema_version,
     )
 
 
@@ -919,6 +960,7 @@ def test_webhook(payload: dict[str, Any]):
     return {"received": True, "message": "Webhook successfully delivered"}
 
 
+app.include_router(create_schema_router(require_api_key))
 app.include_router(
     create_console_router(
         auth_dependency=require_api_key,

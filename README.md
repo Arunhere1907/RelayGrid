@@ -263,6 +263,75 @@ All API error responses use a standardized envelope with `error.code`, `error.me
   }
   ```
 
+### Payload schemas
+
+A producer can ask for its payload to be checked against a registered schema.
+Events sent without `schema_id` are not validated.
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `POST` | `/v1/schemas` | Add the next version of a schema: `{"schema_id": "...", "document": {...}}` |
+| `GET` | `/v1/schemas?schema_id=...&limit=50&offset=0` | List versions with their status |
+| `POST` | `/v1/schemas/{schema_id}/versions/{version}/activate` | Make a version the active one |
+
+These endpoints use the same `X-API-Key` check as the other `/v1` endpoints, so
+the key that sends events can also manage schemas. A `schema_id` is 1-255
+characters from `A-Z a-z 0-9 . _ : -`.
+
+A new version is a `draft`. Activating it makes it `active` and the previous one
+`superseded`. Send `schema_id` with `POST /v1/events` to use the active version,
+or add `schema_version` to pin an active or superseded one. The event stores
+both, and event responses return them. Activation, replay and idempotent retries
+never change or revalidate what an accepted event recorded. A retry with an
+`Idempotency-Key` must name the same `schema_id`.
+
+A schema that cannot be used or a payload that fails it returns `422` with code
+`validation_error`, and nothing is stored. Each entry in `error.details` has one
+of these `type` values:
+
+| `type` | Meaning |
+|---|---|
+| `schema_id_required` | `schema_version` was sent without `schema_id` |
+| `schema_not_found` | No schema has this `schema_id` |
+| `schema_no_active_version` | No version was named and none is active |
+| `schema_version_not_found` | The named version does not exist |
+| `schema_version_inactive` | The named version was never activated |
+| `schema.<keyword>` | The payload breaks this rule, at the path in `loc` |
+
+Errors give the path and the rule, not the submitted value. At most 20 payload
+errors are returned. A path can contain property names from the payload.
+
+#### Supported documents
+
+Documents are a subset of JSON Schema draft 2020-12: `type`, `enum`,
+`properties`, `required`, `additionalProperties`, `items`, `minimum`,
+`maximum`, `minLength`, `maxLength`, `minItems`, `maxItems`, `title`,
+`description` and `$schema`. Other keywords, including `$ref`, `pattern` and
+`anyOf`, are refused. A document is limited to 64 KiB and 20 levels of nested
+objects and arrays.
+
+#### Compatibility and versions
+
+Versions are immutable. A new version must accept every payload that the latest
+version accepted, whether or not that one was activated. Otherwise
+`POST /v1/schemas` returns `409` and lists the breaking changes. Examples of
+breaking changes: a newly required property, a narrower `type` or `enum`, a
+tighter limit, or setting `additionalProperties` to `false`. To make such a
+change, register a new `schema_id`.
+
+An object without `additionalProperties: false` already accepts any value under
+any other name, so describing a new property there narrows it and is refused.
+Close the object in version 1 if you plan to add optional properties.
+
+The check compares keywords and can refuse a change that is in fact safe.
+Activating an older version again is allowed, although it can reject payloads
+that a newer version accepted.
+
+Migration `0007_event_schema_registry.sql` adds the registry tables and two
+nullable columns on `events`. Existing events keep both empty. Run
+`python -m app.db.migrate` before starting the new version. Adding the
+constraints locks `events` while PostgreSQL checks the existing rows.
+
 ### Event inspection and replay
 
 | Method | Endpoint | Purpose |
