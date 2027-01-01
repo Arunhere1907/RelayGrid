@@ -159,10 +159,25 @@ from pathlib import Path
 
 
 def normalized_dump(path: str) -> str:
+    import re
+
+    def _canon_array_cast(match: re.Match[str]) -> str:
+        items = [
+            f"({item.strip()})::text" if not item.strip().endswith("::text") else item.strip()
+            for item in match.group(1).split(",")
+        ]
+        return f"ARRAY[{', '.join(items)}]"
+
     lines = Path(path).read_text(encoding="utf-8").splitlines()
-    return "\n".join(
-        line for line in lines if not line.startswith(("\\restrict ", "\\unrestrict "))
-    )
+    normalized = []
+    for line in lines:
+        if line.startswith(("\\restrict ", "\\unrestrict ")):
+            continue
+        # pg_restore deparses (ARRAY['a'::character varying, ...])::text[] as
+        # ARRAY[('a'::character varying)::text, ...].
+        line = re.sub(r"\(ARRAY\[([^\]]+)\]\)::text\[\]", _canon_array_cast, line)
+        normalized.append(line)
+    return "\n".join(normalized)
 
 
 if normalized_dump(sys.argv[1]) != normalized_dump(sys.argv[2]):
