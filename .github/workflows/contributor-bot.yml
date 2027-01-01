@@ -64,9 +64,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CONTRIBUTOR_BOT_DRY_RUN: ${{ vars.CONTRIBUTOR_BOT_DRY_RUN }}
         run: |
-          PYTHONPATH=tools python3 -m contributor_bot.cli \\
-            --config .github/contributor-bot.json \\
-            --mode issue
+          PYTHONPATH=tools python3 -m contributor_bot.cli --config .github/contributor-bot.json --mode issue
 
   track-pr:
     if: github.event_name == 'pull_request_target'
