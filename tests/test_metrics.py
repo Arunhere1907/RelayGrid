@@ -126,6 +126,9 @@ def test_metrics_endpoint_exposes_prometheus_text_and_respects_toggle(client, mo
     assert response.headers["content-type"].startswith("text/plain")
     assert "# HELP relaygrid_events_ingested_total" in response.text
     assert "# TYPE relaygrid_delivery_attempts_total counter" in response.text
+    assert "# TYPE relaygrid_db_pool_connections gauge" in response.text
+    assert "# TYPE relaygrid_db_pool_checkout_wait_seconds histogram" in response.text
+    assert "# TYPE relaygrid_db_pool_checkout_timeouts_total counter" in response.text
     assert "# HELP relaygrid_worker_delivery_errors_total" in response.text
     assert "relaygrid_worker_poll_errors_total" not in response.text
 
