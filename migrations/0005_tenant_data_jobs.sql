@@ -23,12 +23,8 @@ ALTER TABLE events ADD COLUMN IF NOT EXISTS tenant_id uuid;
 UPDATE events SET tenant_id = '00000000-0000-0000-0000-000000000001' WHERE tenant_id IS NULL;
 ALTER TABLE events ALTER COLUMN tenant_id SET DEFAULT '00000000-0000-0000-0000-000000000001';
 ALTER TABLE events ALTER COLUMN tenant_id SET NOT NULL;
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_events_tenant_id') THEN
-        ALTER TABLE events ADD CONSTRAINT fk_events_tenant_id FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE RESTRICT;
-    END IF;
-END $$;
+ALTER TABLE events DROP CONSTRAINT IF EXISTS fk_events_tenant_id;
+ALTER TABLE events ADD CONSTRAINT fk_events_tenant_id FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE RESTRICT;
 DROP INDEX IF EXISTS ix_events_idempotency_key;
 ALTER TABLE events DROP CONSTRAINT IF EXISTS events_idempotency_key_key;
 CREATE UNIQUE INDEX IF NOT EXISTS ix_events_tenant_idempotency_key
@@ -39,12 +35,8 @@ ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS tenant_id uuid;
 UPDATE audit_logs SET tenant_id = '00000000-0000-0000-0000-000000000001' WHERE tenant_id IS NULL;
 ALTER TABLE audit_logs ALTER COLUMN tenant_id SET DEFAULT '00000000-0000-0000-0000-000000000001';
 ALTER TABLE audit_logs ALTER COLUMN tenant_id SET NOT NULL;
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_audit_logs_tenant_id') THEN
-        ALTER TABLE audit_logs ADD CONSTRAINT fk_audit_logs_tenant_id FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE RESTRICT;
-    END IF;
-END $$;
+ALTER TABLE audit_logs DROP CONSTRAINT IF EXISTS fk_audit_logs_tenant_id;
+ALTER TABLE audit_logs ADD CONSTRAINT fk_audit_logs_tenant_id FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE RESTRICT;
 ALTER TABLE audit_logs DROP CONSTRAINT IF EXISTS audit_logs_action_check;
 ALTER TABLE audit_logs DROP CONSTRAINT IF EXISTS ck_audit_logs_action;
 ALTER TABLE audit_logs ADD CONSTRAINT ck_audit_logs_action CHECK (
