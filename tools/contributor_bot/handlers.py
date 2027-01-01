@@ -156,13 +156,13 @@ def handle_issue_opened(
     marker = format_marker(event="claim_guide")
     client.create_comment(
         issue_number,
-        f"{marker}\\n"
-        f"### Interested in contributing?\\n\\n"
-        f"You can request this issue yourself — no need to wait for a maintainer to assign it.\\n\\n"
-        f"- Comment **`/claim`** to request assignment. The bot checks availability and your active-assignment limit.\\n"
-        f"- Comment **`/help`** to see all contributor commands.\\n"
-        f"- Comment **`/status`** to check the issue and your current assignments.\\n\\n"
-        f"Please wait for the bot's assignment confirmation before starting work. If you need to step back later, use **`/unclaim`** so someone else can pick it up.\\n",
+        f"{marker}\n"
+        f"### Interested in contributing?\n\n"
+        f"You can request this issue yourself — no need to wait for a maintainer to assign it.\n\n"
+        f"- Comment **`/claim`** to request assignment. The bot checks availability and your active-assignment limit.\n"
+        f"- Comment **`/help`** to see all contributor commands.\n"
+        f"- Comment **`/status`** to check the issue and your current assignments.\n\n"
+        f"Please wait for the bot's assignment confirmation before starting work. If you need to step back later, use **`/unclaim`** so someone else can pick it up.\n",
     )
     return ActionResult(True, "claim_guide_posted", {"issue": issue_number})
 
