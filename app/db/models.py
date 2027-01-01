@@ -5,6 +5,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     JSON,
@@ -26,6 +27,14 @@ def utcnow() -> datetime:
 
 class Event(Base):
     __tablename__ = "events"
+    __table_args__ = (
+        CheckConstraint("(schema_id IS NULL) = (schema_version IS NULL)", name="ck_events_schema_pair"),
+        ForeignKeyConstraint(
+            ["schema_id", "schema_version"],
+            ["event_schema_versions.schema_id", "event_schema_versions.version"],
+            name="fk_events_schema_version",
+        ),
+    )
 
     id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     event_type = mapped_column(String(255), nullable=False, index=True)
@@ -41,6 +50,37 @@ class Event(Base):
     processing_started_at = mapped_column(DateTime(timezone=True), nullable=True)
     traceparent = mapped_column(String(55), nullable=True)
     payload_sha256 = mapped_column(String(64), nullable=True)
+    schema_id = mapped_column(String(255), nullable=True)
+    schema_version = mapped_column(Integer, nullable=True)
+
+
+class EventSchemaVersion(Base):
+    """Immutable. PostgreSQL rules ignore updates and deletes."""
+
+    __tablename__ = "event_schema_versions"
+
+    schema_id = mapped_column(String(255), primary_key=True)
+    version = mapped_column(Integer, primary_key=True, autoincrement=False)
+    document = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=False)
+    created_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class EventSchemaActivation(Base):
+    """A version that has been activated. The highest sequence is the active one."""
+
+    __tablename__ = "event_schema_activations"
+    __table_args__ = (
+        UniqueConstraint("schema_id", "sequence"),
+        ForeignKeyConstraint(
+            ["schema_id", "version"],
+            ["event_schema_versions.schema_id", "event_schema_versions.version"],
+        ),
+    )
+
+    schema_id = mapped_column(String(255), primary_key=True)
+    version = mapped_column(Integer, primary_key=True, autoincrement=False)
+    sequence = mapped_column(Integer, nullable=False)
+    activated_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class DeliveryAttempt(Base):

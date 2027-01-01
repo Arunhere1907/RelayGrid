@@ -220,22 +220,117 @@ Returns `202 Accepted` with the newly created `EventResponse`:
 
 #### Common error responses
 
+All API error responses use a standardized envelope with `error.code`, `error.message`, `error.request_id` (matching `X-Request-ID`), and optional sanitized `error.details` for validation errors:
+
 - **`401 Unauthorized`** — missing or invalid `X-API-Key` when `RELAYGRID_API_KEY` is set:
   ```json
-  { "detail": "Invalid or missing API key" }
+  {
+    "error": {
+      "code": "unauthorized",
+      "message": "Invalid or missing API key",
+      "request_id": "req-001"
+    }
+  }
   ```
 - **`422 Unprocessable Entity`** — invalid `Idempotency-Key` format:
   ```json
-  { "detail": "Invalid Idempotency-Key" }
+  {
+    "error": {
+      "code": "validation_error",
+      "message": "Invalid Idempotency-Key",
+      "request_id": "req-001"
+    }
+  }
   ```
 - **`404 Not Found`** — unknown `event_id` on inspection, attempts, or replay:
   ```json
-  { "detail": "Event not found" }
+  {
+    "error": {
+      "code": "not_found",
+      "message": "Event not found",
+      "request_id": "req-001"
+    }
+  }
   ```
 - **`413 Payload Too Large`** — serialized payload exceeds `MAX_EVENT_PAYLOAD_BYTES`:
   ```json
-  { "detail": "Event payload exceeds configured size limit" }
+  {
+    "error": {
+      "code": "payload_too_large",
+      "message": "Event payload exceeds configured size limit",
+      "request_id": "req-001"
+    }
+  }
   ```
+
+### Payload schemas
+
+A producer can ask for its payload to be checked against a registered schema.
+Events sent without `schema_id` are not validated.
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `POST` | `/v1/schemas` | Add the next version of a schema: `{"schema_id": "...", "document": {...}}` |
+| `GET` | `/v1/schemas?schema_id=...&limit=50&offset=0` | List versions with their status |
+| `POST` | `/v1/schemas/{schema_id}/versions/{version}/activate` | Make a version the active one |
+
+These endpoints use the same `X-API-Key` check as the other `/v1` endpoints, so
+the key that sends events can also manage schemas. A `schema_id` is 1-255
+characters from `A-Z a-z 0-9 . _ : -`.
+
+A new version is a `draft`. Activating it makes it `active` and the previous one
+`superseded`. Send `schema_id` with `POST /v1/events` to use the active version,
+or add `schema_version` to pin an active or superseded one. The event stores
+both, and event responses return them. Activation, replay and idempotent retries
+never change or revalidate what an accepted event recorded. A retry with an
+`Idempotency-Key` must name the same `schema_id`.
+
+A schema that cannot be used or a payload that fails it returns `422` with code
+`validation_error`, and nothing is stored. Each entry in `error.details` has one
+of these `type` values:
+
+| `type` | Meaning |
+|---|---|
+| `schema_id_required` | `schema_version` was sent without `schema_id` |
+| `schema_not_found` | No schema has this `schema_id` |
+| `schema_no_active_version` | No version was named and none is active |
+| `schema_version_not_found` | The named version does not exist |
+| `schema_version_inactive` | The named version was never activated |
+| `schema.<keyword>` | The payload breaks this rule, at the path in `loc` |
+
+Errors give the path and the rule, not the submitted value. At most 20 payload
+errors are returned. A path can contain property names from the payload.
+
+#### Supported documents
+
+Documents are a subset of JSON Schema draft 2020-12: `type`, `enum`,
+`properties`, `required`, `additionalProperties`, `items`, `minimum`,
+`maximum`, `minLength`, `maxLength`, `minItems`, `maxItems`, `title`,
+`description` and `$schema`. Other keywords, including `$ref`, `pattern` and
+`anyOf`, are refused. A document is limited to 64 KiB and 20 levels of nested
+objects and arrays.
+
+#### Compatibility and versions
+
+Versions are immutable. A new version must accept every payload that the latest
+version accepted, whether or not that one was activated. Otherwise
+`POST /v1/schemas` returns `409` and lists the breaking changes. Examples of
+breaking changes: a newly required property, a narrower `type` or `enum`, a
+tighter limit, or setting `additionalProperties` to `false`. To make such a
+change, register a new `schema_id`.
+
+An object without `additionalProperties: false` already accepts any value under
+any other name, so describing a new property there narrows it and is refused.
+Close the object in version 1 if you plan to add optional properties.
+
+The check compares keywords and can refuse a change that is in fact safe.
+Activating an older version again is allowed, although it can reject payloads
+that a newer version accepted.
+
+Migration `0007_event_schema_registry.sql` adds the registry tables and two
+nullable columns on `events`. Existing events keep both empty. Run
+`python -m app.db.migrate` before starting the new version. Adding the
+constraints locks `events` while PostgreSQL checks the existing rows.
 
 ### Event inspection and replay
 
@@ -345,7 +440,11 @@ contents. A malformed key is rejected with `422` and:
 
 ```json
 {
-  "detail": "Invalid Idempotency-Key"
+  "error": {
+    "code": "validation_error",
+    "message": "Invalid Idempotency-Key",
+    "request_id": "checkout-req-1"
+  }
 }
 ```
 
@@ -356,28 +455,36 @@ When `RELAYGRID_API_KEY` is set, a missing or wrong `X-API-Key` returns
 
 ```json
 {
-  "detail": "Invalid or missing API key"
+  "error": {
+    "code": "unauthorized",
+    "message": "Invalid or missing API key",
+    "request_id": "checkout-req-1"
+  }
 }
 ```
 
 A body that fails validation, for example a missing `payload`, returns
-`422` with FastAPI's field-level detail:
+`422` with sanitized field-level `details` (raw submitted values are never echoed):
 
 ```json
 {
-  "detail": [
-    {
-      "type": "missing",
-      "loc": ["body", "payload"],
-      "msg": "Field required",
-      "input": {"event_type": "payment.succeeded"}
-    }
-  ]
+  "error": {
+    "code": "validation_error",
+    "message": "Request validation failed",
+    "request_id": "checkout-req-1",
+    "details": [
+      {
+        "loc": ["body", "payload"],
+        "msg": "Field required",
+        "type": "missing"
+      }
+    ]
+  }
 }
 ```
 
 An event payload larger than `MAX_EVENT_PAYLOAD_BYTES` returns `413` with
-`{"detail": "Event payload exceeds configured size limit"}`.
+`code: "payload_too_large"` and `message: "Event payload exceeds configured size limit"`.
 
 #### Inspect an event and its attempts
 
@@ -389,7 +496,7 @@ curl http://127.0.0.1:8001/v1/events/3fa85f64-5717-4562-b3fc-2c963f66afa6/attemp
 `GET /v1/events/{event_id}` returns `200` with the same event shape as
 creation, reflecting the current `status`, `attempts`, `delivered_at`,
 `next_attempt_at` and `last_error`. An unknown id returns `404` with
-`{"detail": "Event not found"}`.
+`error.code = "not_found"` and `error.message = "Event not found"`.
 
 `GET /v1/events/{event_id}/attempts` returns `200` with a JSON array of
 delivery attempts in attempt order (an empty array before the first
@@ -426,7 +533,7 @@ original `event_type` and `payload`, `status` `pending`, `attempts` `0`,
 and a fresh `request_id` (also returned in the `X-Request-ID` header). The
 new event does not reuse the original event's idempotency key, and the
 original event is left unchanged. An unknown id returns `404` with
-`{"detail": "Event not found"}`.
+`error.code = "not_found"` and `error.message = "Event not found"`.
 
 ## Local development
 

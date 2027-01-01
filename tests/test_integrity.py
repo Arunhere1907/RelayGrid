@@ -83,7 +83,7 @@ def test_changed_payload_is_reported_and_not_replayed(client, database, caplog):
         response = client.post(f"/v1/events/{created['id']}/replay")
 
     assert response.status_code == 500
-    assert response.json() == {"detail": "payload_integrity_mismatch"}
+    assert response.json()["error"]["message"] == "payload_integrity_mismatch"
     record = next(r for r in caplog.records if r.message == "payload_integrity_mismatch")
     assert record.fields["event_id"] == created["id"]
     assert "value" not in caplog.text + str(record.fields)
@@ -117,6 +117,7 @@ def test_migration_keeps_events_that_were_already_stored(postgres_url, tmp_path,
         assert migrations.migrate(source) == [
             "0004_security_audit_log.sql",
             "0005_payload_digest.sql",
+            "0007_event_schema_registry.sql",
         ]
         with engine.connect() as connection:
             row = connection.execute(text("SELECT payload, payload_sha256 FROM events")).one()

@@ -13,8 +13,15 @@ from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 
 from app.db.database import Base
-from app.db.models import AuditLog, DeliveryAttempt, Event
+from app.db.models import (
+    AuditLog,
+    DeliveryAttempt,
+    Event,
+    EventSchemaActivation,
+    EventSchemaVersion,
+)
 from app.receiver import main as receiver
+from app.receiver import schema_api
 from app.worker import main as worker
 
 pytestmark = pytest.mark.postgres
@@ -447,3 +454,77 @@ def test_claim_events_uses_postgres_clock_not_skewed_python_clock(postgres, monk
     assert worker.claim_events() == []
     with postgres() as db:
         assert db.get(Event, event_id).status == "processing"
+
+
+def test_concurrent_schema_versions_and_activations(postgres):
+    def create(n):
+        with postgres() as db:
+            body = schema_api.SchemaCreate(schema_id="order", document={"title": str(n)})
+            return routes["create_version"](body, db).version
+
+    def activate(version):
+        with postgres() as db:
+            routes["activate_version"]("order", version, db)
+
+    routes = {
+        route.name: route.endpoint
+        for route in schema_api.create_schema_router(receiver.require_api_key).routes
+    }
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert sorted(pool.map(create, range(16))) == list(range(1, 17))
+        # Each version twice, so that two writers also race to activate the same one.
+        list(pool.map(activate, [*range(1, 17), *range(1, 17)]))
+
+    with postgres() as db:
+        sequences = db.scalars(select(EventSchemaActivation.sequence)).all()
+        assert len(sequences) == len(set(sequences)) == 16
+        listed = routes["list_versions"]("order", 50, 0, db)
+    assert [item.status for item in listed.items].count("active") == 1
+    assert [item.status for item in listed.items].count("superseded") == 15
+
+
+def test_schema_versions_cannot_be_changed_or_deleted(postgres):
+    with postgres() as db:
+        db.add(EventSchemaVersion(schema_id="order", version=1, document={"type": "object"}))
+        db.commit()
+
+    engine = postgres.kw["bind"]
+    with engine.begin() as connection:
+        updated = connection.execute(
+            text("""UPDATE event_schema_versions SET document = '{}'::jsonb""")
+        )
+        deleted = connection.execute(text("DELETE FROM event_schema_versions"))
+    assert (updated.rowcount, deleted.rowcount) == (0, 0)
+    with postgres() as db:
+        assert db.get(EventSchemaVersion, ("order", 1)).document == {"type": "object"}
+
+    # An event cannot name a version that does not exist, or only half of one.
+    for identity in ({"schema_id": "order", "schema_version": 2}, {"schema_id": "order"}):
+        with pytest.raises(IntegrityError):
+            add_events(postgres, 1, **identity)
+
+
+def test_migration_adds_the_registry_to_a_database_with_events(
+    postgres_url, migrate, tmp_path
+):
+    migration_dir = Path(__file__).resolve().parents[1] / "migrations"
+    for path in migration_dir.glob("*.sql"):
+        if path.name < "0007":
+            (tmp_path / path.name).write_text(path.read_text())
+    migrate(migration_dir=tmp_path)
+    engine = create_engine(postgres_url)
+    insert = text(
+        "INSERT INTO events (id, event_type, payload, status, attempts, created_at) "
+        "VALUES (gen_random_uuid(), 'old.event', '{}', 'delivered', 1, now())"
+    )
+    with engine.begin() as connection:
+        connection.execute(insert)
+
+    assert migrate() == ["0007_event_schema_registry.sql"]
+
+    with engine.connect() as connection:
+        row = connection.execute(
+            text("SELECT schema_id, schema_version FROM events")
+        ).one()
+    engine.dispose()
+    assert tuple(row) == (None, None)
