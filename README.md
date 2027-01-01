@@ -374,6 +374,22 @@ system are not implemented. Configure browser origins with
 Ingestion rejects event payloads larger than `MAX_EVENT_PAYLOAD_BYTES`
 (default 1 MiB).
 
+### Payload integrity
+
+Each accepted event stores `payload_sha256`, a SHA-256 of the payload written as canonical JSON (sorted keys, no extra spaces, UTF-8). Event responses include it with `integrity_verified`:
+
+| `integrity_verified` | Meaning |
+| --- | --- |
+| `true` | The stored payload matches its digest |
+| `false` | The stored payload was changed after it was accepted |
+| `null` | The event has no digest (stored before this was added) |
+
+Replaying an event whose payload no longer matches returns `500` with `{"detail": "payload_integrity_mismatch"}` and writes a `payload_integrity_mismatch` log with the event and request IDs, never the payload. No new event is created.
+
+The digest detects accidental changes, such as database corruption or a faulty migration. It is not a signature: someone who can edit the row can also edit the digest.
+
+Run `python -m app.db.migrate` when upgrading, to add the column.
+
 ### Response and error examples
 
 The examples below use the local API address (`http://127.0.0.1:8001`). Add

@@ -63,6 +63,9 @@ def _adopt_existing_schema(connection: psycopg.Connection, available: list[str])
         ):
             adopted.add("0003_delivery_error_codes.sql")
 
+        if _column_exists(connection, "events", "payload_sha256") and "0005_payload_digest.sql" in available:
+            adopted.add("0005_payload_digest.sql")
+
     has_audit_logs = _table_exists(connection, "audit_logs") and all(
         _column_exists(connection, "audit_logs", column)
         for column in (
