@@ -82,6 +82,11 @@ Tenant isolation, persisted destination management, and delivery metrics are pla
 
 ## API
 
+The [OpenAPI snapshot](docs/api/openapi.json) lists the routes and schemas exposed
+by FastAPI. Run `python scripts/export_openapi.py --check` to compare it with the
+current app without starting the server or connecting to a database. See the
+[contract update instructions](CONTRIBUTING.md#openapi-contract) for API changes.
+
 ### Submit an event
 
 `POST /v1/events`
