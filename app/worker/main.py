@@ -19,6 +19,7 @@ from prometheus_client import start_http_server
 from sqlalchemy import case, delete, func, or_, select
 
 from app import telemetry
+from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
 from app.delivery.network_policy import NetworkPolicy, SSRFBlockedError, SSRFProtectedTransport
 from app.db.database import SessionLocal
 from app.db.models import DeliveryAttempt, Event
@@ -239,6 +240,7 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
                 for previous in stale_attempts:
                     previous.status = "interrupted"
                     previous.error = "Worker lease expired before attempt completed"
+                    previous.error_code = DeliveryErrorCode.LEASE_EXPIRED
                     previous.completed_at = effective_now
                     previous.duration_ms = max(
                         0, int((effective_now - aware_utc(previous.started_at)).total_seconds() * 1000)
@@ -248,6 +250,7 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
             if event.attempts >= MAX_ATTEMPTS:
                 event.status = "failed"
                 event.last_error = event.last_error or "Maximum delivery attempts exhausted after worker interruption"
+                event.error_code = DeliveryErrorCode.MAX_ATTEMPTS_EXHAUSTED
                 event.processing_started_at = None
                 event.next_attempt_at = None
                 exhausted_count += 1
@@ -255,6 +258,8 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
 
             event.attempts += 1
             event.status = "processing"
+            if is_reclaimed:
+                event.error_code = DeliveryErrorCode.LEASE_EXPIRED
             event.processing_started_at = effective_now
             attempt = DeliveryAttempt(event_id=event.id, attempt_number=event.attempts, started_at=effective_now)
             db.add(attempt)
@@ -398,6 +403,7 @@ def send_and_record(
     response_status: int | None = None
     retry_after_header: str | None = None
     error: str | None = None
+    error_code: DeliveryErrorCode | None = None
     retryable = True
 
     body = serialize_envelope(envelope)
@@ -408,6 +414,7 @@ def send_and_record(
     try:
         with client.stream("POST", DELIVERY_URL, content=body, headers=headers) as response:
             response_status = response.status_code
+            error_code = classify_delivery_failure(status_code=response_status)
             if 200 <= response.status_code < 300:
                 retryable = False
             else:
@@ -418,12 +425,15 @@ def send_and_record(
             _drain_response(response, DELIVERY_MAX_RESPONSE_BYTES)
     except SSRFBlockedError as exc:
         error = str(exc)
+        error_code = classify_delivery_failure(error=exc)
         retryable = False
-    except httpx.InvalidURL:
+    except httpx.InvalidURL as exc:
         error = "Invalid destination URL"
+        error_code = classify_delivery_failure(error=exc)
         retryable = False
     except httpx.RequestError as exc:
         error = f"{type(exc).__name__}: {exc}"
+        error_code = classify_delivery_failure(error=exc)
         retryable = True
     finally:
         if owns_client:
@@ -441,6 +451,7 @@ def send_and_record(
         attempt.completed_at = now
         attempt.response_status = response_status
         attempt.error = error
+        attempt.error_code = error_code
         attempt.duration_ms = duration_ms
         event.processing_started_at = None
         event.last_error = error
@@ -449,6 +460,7 @@ def send_and_record(
             outcome = "delivered"
             attempt.status = "delivered"
             event.status = "delivered"
+            event.error_code = None
             event.delivered_at = now
             event.next_attempt_at = None
         elif retryable and event.attempts < MAX_ATTEMPTS:
@@ -461,11 +473,17 @@ def send_and_record(
             attempt.status = "retry_scheduled"
             attempt.next_retry_at = retry_at
             event.status = "retry_scheduled"
+            event.error_code = error_code
             event.next_attempt_at = retry_at
         else:
             outcome = "failed"
             attempt.status = "failed"
             event.status = "failed"
+            event.error_code = (
+                DeliveryErrorCode.MAX_ATTEMPTS_EXHAUSTED
+                if retryable and event.attempts >= MAX_ATTEMPTS
+                else error_code
+            )
             event.next_attempt_at = None
         outcome = attempt.status
 

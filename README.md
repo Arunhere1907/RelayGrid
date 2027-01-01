@@ -138,6 +138,7 @@ First request returns `202 Accepted` with header `X-Request-ID: req-001`:
   "delivered_at": null,
   "next_attempt_at": null,
   "last_error": null,
+  "error_code": null,
   "request_id": "req-001"
 }
 ```
@@ -183,6 +184,7 @@ Returns `200 OK` with an array of `AttemptResponse` records ordered by `attempt_
     "completed_at": "2026-12-29T05:00:01.142000Z",
     "response_status": 200,
     "error": null,
+    "error_code": null,
     "duration_ms": 142,
     "next_retry_at": null
   }
@@ -479,7 +481,14 @@ curl http://127.0.0.1:8001/v1/events/3fa85f64-5717-4562-b3fc-2c963f66afa6/attemp
 
 `GET /v1/events/{event_id}` returns `200` with the same event shape as
 creation, reflecting the current `status`, `attempts`, `delivered_at`,
-`next_attempt_at` and `last_error`. An unknown id returns `404` with
+`next_attempt_at`, `last_error`, and nullable `error_code`. Error codes come
+from a fixed set of HTTP and transport categories, so they can be aggregated
+without including destination details. The bounded values are `http_3xx_redirect`,
+`http_408_timeout`, `http_425_too_early`, `http_429_rate_limited`,
+`http_4xx_client`, `http_5xx_server`, `connect_timeout`, `read_timeout`,
+`connect_error`, `dns_error`, `tls_error`, `network_error`, `lease_expired`,
+and `max_attempts_exhausted`. Write and connection-pool timeouts map to
+`network_error`. An unknown ID returns `404` with
 `error.code = "not_found"` and `error.message = "Event not found"`.
 
 `GET /v1/events/{event_id}/attempts` returns `200` with a JSON array of
@@ -496,6 +505,7 @@ attempt), for example after one failed delivery that will be retried:
     "completed_at": "2026-12-29T03:00:06Z",
     "response_status": 503,
     "error": "Destination returned HTTP 503",
+    "error_code": "http_5xx_server",
     "duration_ms": 812,
     "next_retry_at": "2026-12-29T03:01:06Z"
   }

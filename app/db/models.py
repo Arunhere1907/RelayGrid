@@ -43,6 +43,7 @@ class Event(Base):
     attempts = mapped_column(Integer, nullable=False, default=0)
     next_attempt_at = mapped_column(DateTime(timezone=True), nullable=True)
     last_error = mapped_column(Text, nullable=True)
+    error_code = mapped_column(String(32), nullable=True)
     created_at = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     delivered_at = mapped_column(DateTime(timezone=True), nullable=True)
     idempotency_key = mapped_column(String(255), nullable=True, unique=True)
@@ -94,6 +95,7 @@ class DeliveryAttempt(Base):
     completed_at = mapped_column(DateTime(timezone=True), nullable=True)
     response_status = mapped_column(Integer, nullable=True)
     error = mapped_column(Text, nullable=True)
+    error_code = mapped_column(String(32), nullable=True)
     duration_ms = mapped_column(Integer, nullable=True)
     next_retry_at = mapped_column(DateTime(timezone=True), nullable=True)
 
