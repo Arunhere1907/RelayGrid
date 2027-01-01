@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import telemetry
+from app.delivery.errors import DeliveryErrorCode
 from app.db.database import get_db
 from app.db.models import AuditLog, DeliveryAttempt, Event
 from app.metrics import (
@@ -291,6 +292,7 @@ class EventResponse(BaseModel):
     delivered_at: datetime | None = None
     next_attempt_at: datetime | None = None
     last_error: str | None = None
+    error_code: DeliveryErrorCode | None = None
     request_id: str | None = None
     schema_id: str | None = None
     schema_version: int | None = None
@@ -333,6 +335,7 @@ class AttemptResponse(BaseModel):
     completed_at: datetime | None
     response_status: int | None
     error: str | None
+    error_code: DeliveryErrorCode | None
     duration_ms: int | None
     next_retry_at: datetime | None
 
@@ -492,6 +495,7 @@ def create_event(
             delivered_at=value.delivered_at,
             next_attempt_at=value.next_attempt_at,
             last_error=value.last_error,
+            error_code=value.error_code,
             request_id=value.request_id,
             schema_id=value.schema_id,
             schema_version=value.schema_version,
@@ -769,6 +773,7 @@ def list_events(
                 delivered_at=event.delivered_at,
                 next_attempt_at=event.next_attempt_at,
                 last_error=event.last_error,
+                error_code=event.error_code,
                 request_id=event.request_id,
                 schema_id=event.schema_id,
                 schema_version=event.schema_version,
@@ -802,6 +807,7 @@ def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(r
         delivered_at=event.delivered_at,
         next_attempt_at=event.next_attempt_at,
         last_error=event.last_error,
+        error_code=event.error_code,
         request_id=event.request_id,
         schema_id=event.schema_id,
         schema_version=event.schema_version,
@@ -828,6 +834,7 @@ def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depen
             completed_at=attempt.completed_at,
             response_status=attempt.response_status,
             error=attempt.error,
+            error_code=attempt.error_code,
             duration_ms=attempt.duration_ms,
             next_retry_at=attempt.next_retry_at,
         )
@@ -947,6 +954,7 @@ def replay_event(
         delivered_at=replay.delivered_at,
         next_attempt_at=replay.next_attempt_at,
         last_error=replay.last_error,
+        error_code=replay.error_code,
         request_id=replay.request_id,
         schema_id=replay.schema_id,
         schema_version=replay.schema_version,
