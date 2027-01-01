@@ -216,7 +216,11 @@ def test_event_rejects_extra_fields_and_returns_request_id(client):
 
     assert response.status_code == 422
     assert response.headers["X-Request-ID"] == "unexpected-field"
-    assert response.json()["detail"][0]["loc"] == ["body", "other"]
+    body = response.json()
+    assert body["error"]["code"] == "validation_error"
+    assert body["error"]["request_id"] == "unexpected-field"
+    assert body["error"]["details"][0]["loc"] == ["body", "other"]
+    assert "input" not in body["error"]["details"][0]
 
 
 @pytest.mark.parametrize(("value", "status"), [("é", 202), ("éa", 413)])
