@@ -99,6 +99,18 @@ Example request:
 }
 ```
 
+### Analytics summary
+
+`GET /v1/analytics/summary?range=24h` returns 24 hourly buckets. Use `7d` or
+`30d` for daily buckets. Each window includes the current UTC bucket and
+excludes the start of the next one. Events use creation time and attempts
+use start time.
+
+Latency ignores missing durations and treats negative durations as zero.
+The p95 is the sample at rank `ceil(0.95 × sample count)` in ascending order,
+without interpolation. The eight most frequent event types break ties by name.
+The five most recent failures break timestamp ties by descending event ID.
+
 ### Health check
 
 `GET /health`
