@@ -3,6 +3,8 @@ name: Contributor Bot
 on:
   issue_comment:
     types: [created]
+  issues:
+    types: [opened, reopened]
   pull_request_target:
     types: [opened, reopened, edited, ready_for_review, closed]
 
@@ -14,7 +16,7 @@ permissions:
 concurrency:
   group: >-
     contributor-bot-${{ github.repository }}-${{
-      github.event_name == 'issue_comment' && format('issue-{0}', github.event.issue.number) || format('pr-{0}', github.event.pull_request.number)
+      github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) || format('issue-{0}', github.event.issue.number)
     }}
   cancel-in-progress: false
 
@@ -42,6 +44,29 @@ jobs:
           PYTHONPATH=tools python3 -m contributor_bot.cli \
             --config .github/contributor-bot.json \
             --mode issue_comment
+
+  guide-new-issue:
+    if: github.event_name == 'issues' && (github.event.action == 'opened' || github.event.action == 'reopened')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out trusted default branch only
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Post contributor claim instructions
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONTRIBUTOR_BOT_DRY_RUN: ${{ vars.CONTRIBUTOR_BOT_DRY_RUN }}
+        run: |
+          PYTHONPATH=tools python3 -m contributor_bot.cli \\
+            --config .github/contributor-bot.json \\
+            --mode issue
 
   track-pr:
     if: github.event_name == 'pull_request_target'
