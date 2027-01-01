@@ -13,7 +13,7 @@ from typing import Any
 from .config import ConfigError, load_config
 from .dashboard import write_dashboard
 from .github_client import GitHubAPIError, GitHubClient
-from .handlers import handle_inactivity_sweep, handle_issue_comment, handle_pull_request
+from .handlers import handle_inactivity_sweep, handle_issue_comment, handle_issue_opened, handle_pull_request
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -70,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--mode",
         required=True,
-        choices=("issue_comment", "pull_request", "inactivity", "dashboard"),
+        choices=("issue_comment", "issue", "pull_request", "inactivity", "dashboard"),
     )
     parser.add_argument("--event-path", default=os.getenv("GITHUB_EVENT_PATH"))
     parser.add_argument("--repo", default=os.getenv("GITHUB_REPOSITORY"))
@@ -95,6 +95,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.mode == "issue_comment":
             result = handle_issue_comment(client, cfg, _load_event_payload(args.event_path))
+        elif args.mode == "issue":
+            result = handle_issue_opened(client, cfg, _load_event_payload(args.event_path))
         elif args.mode == "pull_request":
             result = handle_pull_request(client, cfg, _load_event_payload(args.event_path))
         elif args.mode == "inactivity":

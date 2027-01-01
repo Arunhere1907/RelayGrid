@@ -25,6 +25,7 @@ from contributor_bot.github_client import GitHubAPIError, GitHubClient, RateLimi
 from contributor_bot.handlers import (  # noqa: E402
     handle_inactivity_sweep,
     handle_issue_comment,
+    handle_issue_opened,
     handle_pull_request,
 )
 from contributor_bot.tests.fake_github import FakeGitHubClient  # noqa: E402
@@ -125,6 +126,40 @@ class CommandParserTests(unittest.TestCase):
             [42, 105],
         )
         self.assertEqual(extract_linked_issues("chore: docs", "```\nCloses #999\n```"), [])
+
+
+class NewIssueGuidanceTests(unittest.TestCase):
+    def test_new_eligible_unassigned_issue_gets_claim_instructions_once(self) -> None:
+        cfg = _make_cfg()
+        gh = FakeGitHubClient()
+        gh.seed_issue(9, title="Add retry support", labels=["SWoC27", "easy"])
+        event = {"action": "opened", "issue": {"number": 9}}
+
+        first = handle_issue_opened(gh, cfg, event)
+        second = handle_issue_opened(gh, cfg, event)
+
+        self.assertEqual(first.action, "claim_guide_posted")
+        self.assertEqual(second.action, "claim_guide_already_posted")
+        self.assertEqual(gh.issues[9]["assignees"], [])
+        bot_comments = [c for c in gh.comments[9] if c["user"]["type"] == "Bot"]
+        self.assertEqual(len(bot_comments), 1)
+        self.assertIn("/claim", bot_comments[0]["body"])
+        self.assertIn("/help", bot_comments[0]["body"])
+        self.assertIn("wait for the bot's assignment confirmation", bot_comments[0]["body"])
+
+    def test_assigned_or_ineligible_issue_does_not_get_claim_instructions(self) -> None:
+        cfg = _make_cfg()
+        gh = FakeGitHubClient()
+        gh.seed_issue(10, assignees=["alice"])
+        gh.seed_issue(11, labels=["duplicate"])
+
+        assigned = handle_issue_opened(gh, cfg, {"action": "opened", "issue": {"number": 10}})
+        excluded = handle_issue_opened(gh, cfg, {"action": "opened", "issue": {"number": 11}})
+
+        self.assertEqual(assigned.action, "issue_already_assigned")
+        self.assertEqual(excluded.action, "issue_not_claimable")
+        self.assertEqual(gh.comments[10], [])
+        self.assertEqual(gh.comments[11], [])
 
 
 class ClaimAndOnboardingTests(unittest.TestCase):

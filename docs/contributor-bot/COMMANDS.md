@@ -9,6 +9,10 @@
 | `/status` | Show assignee, claiming eligibility, `SWoC27` / difficulty labels, and your active assignment count. | Read-only check; never modifies state. |
 | `/help` | Post the command summary and link to `CONTRIBUTING.md`. | Available to anyone. |
 
+## How Contributors Discover the Bot
+
+When an eligible, unassigned issue is opened or reopened, the bot posts a one-time comment explaining that contributors can self-assign by commenting `/claim`. It also points them to `/help`, `/status`, and `/unclaim`. The issue stays unassigned until a contributor explicitly claims it and the bot confirms the assignment. Already-assigned and excluded issues are not given this prompt.
+
 ## Maintainer Commands
 
 Authorized maintainers only (verified via repository permissions / `author_association` / `maintainers` config—never by comment text):
