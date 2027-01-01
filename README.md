@@ -481,6 +481,7 @@ target. Destination registration and fan-out are not implemented yet.
 |---|---|---|---|
 | `POSTGRES_PASSWORD` | (set in `.env`) | non-empty | Compose PostgreSQL/API/worker |
 | `DATABASE_URL` | local PostgreSQL URL in `.env.example` | required unless `DATABASE_HOST` + `DATABASE_PASSWORD` are set | Local API/worker processes |
+| `DELIVERY_SIGNING_SECRET` | unset (unsigned) | optional string | Worker [delivery signing](#delivery-signatures) |
 | `DATABASE_HOST` / `DATABASE_PORT` | unset / `5432` | `1..65535` for port | Component DB connection |
 | `DATABASE_USER` / `DATABASE_NAME` | `relaygrid` / `relaygrid` | non-empty | Component DB connection |
 | `RELAYGRID_API_KEY` | unset (no auth) | optional string | API: single-key `X-API-Key` check on `/v1` |
@@ -637,6 +638,68 @@ RelayGrid committed the result can cause a duplicate attempt.
 The worker supports bounded concurrent deliveries through
 `WORKER_CONCURRENCY` (default `4`). Each claimed row is locked and committed
 before any outbound network request begins.
+
+## Delivery Signatures
+
+When `DELIVERY_SIGNING_SECRET` is set, every delivery request, including
+retries and replays, carries:
+
+```text
+X-RelayGrid-Signature-V1: sha256=<64 lowercase hex characters>
+```
+
+When it is unset or blank, no signature header is sent and deliveries are
+otherwise unchanged. A receiver that expects signatures must reject requests
+without one.
+
+Generate a secret with `python -c "import secrets; print(secrets.token_hex(32))"`.
+Restart the worker after changing it.
+
+### Canonicalization
+
+V1 is HMAC-SHA256, keyed with the UTF-8 bytes of the secret string (do not
+hex-decode it), over the raw request body. The body is compact UTF-8 JSON, but
+receivers must not rely on that: verify the bytes exactly as received, **before**
+parsing. Re-serializing parsed JSON can change the bytes and fail verification.
+
+### Verify a signature
+
+```python
+import hashlib
+import hmac
+
+
+def verify(body: bytes, header: str, secrets: list[str]) -> bool:
+    return any(
+        hmac.compare_digest(
+            ("sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()).encode(),
+            header.encode(),
+        )
+        for secret in secrets
+    )
+
+
+body = b'{"id":"00000000-0000-0000-0000-000000000001","event_type":"user.created","payload":{"name":"Asha"}}'
+header = "sha256=2dbd00e7210f1d4ca52f1f797b69fa4ae5cf620e5d27b7f0f2179dfd2b2deab3"
+
+assert verify(body, header, ["example-secret-not-for-production"])
+assert not verify(body + b" ", header, ["example-secret-not-for-production"])
+```
+
+### Key rotation
+
+The worker signs with one secret at a time. To rotate without rejecting
+deliveries:
+
+1. Configure the receiver to accept both the old and the new secret.
+2. Change `DELIVERY_SIGNING_SECRET` and restart all workers.
+3. Once no worker uses the old secret, remove it from the receiver.
+
+If a secret is compromised, remove it from the receiver immediately and accept
+that requests will fail until both sides use the new one.
+
+A signature does not prevent replay: V1 has no signed timestamp or nonce. Use
+HTTPS, and make processing idempotent using the signed `id` field.
 
 ## Tracing
 

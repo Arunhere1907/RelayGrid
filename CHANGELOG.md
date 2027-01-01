@@ -15,3 +15,4 @@ The project is currently under active development.
 - Docker Compose PostgreSQL environment.
 - PostgreSQL tests for the migration, concurrent claims, and idempotency keys.
 - OpenTelemetry traces from the request to every delivery attempt, off by default.
+- Optional HMAC-SHA256 signing of outbound deliveries (`DELIVERY_SIGNING_SECRET`).

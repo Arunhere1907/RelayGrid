@@ -1,5 +1,9 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
 import logging
+from pathlib import Path
 from random import Random
 
 import httpx
@@ -530,3 +534,53 @@ def test_retry_after_shorter_than_backoff_keeps_backoff_and_ignores_terminal(dat
         bad_event = db.get(Event, bad_event_id)
         assert bad_event.status == "failed"
         assert bad_event.next_attempt_at is None
+
+
+def test_signature_matches_known_vector_and_rejects_changed_body():
+    body = b'{"id":"00000000-0000-0000-0000-000000000001","event_type":"user.created","payload":{"name":"Asha"}}'
+    secret = "example-secret-not-for-production"
+    expected = "sha256=2dbd00e7210f1d4ca52f1f797b69fa4ae5cf620e5d27b7f0f2179dfd2b2deab3"
+
+    assert worker.sign_body(body, secret) == expected
+    assert not hmac.compare_digest(worker.sign_body(body + b" ", secret), expected)
+
+
+def test_readme_verification_example_runs():
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    section = readme.split("### Verify a signature", 1)[1]
+    exec(section.split("```python\n", 1)[1].split("```", 1)[0], {})
+
+
+@pytest.mark.parametrize("secret", ["test-signing-secret", None])
+def test_delivery_signs_exact_bytes_only_when_configured(database, monkeypatch, caplog, secret):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "DELIVERY_SIGNING_SECRET", secret)
+    with database() as db:
+        event = Event(event_type="test.event", payload={"name": "Zo\u00eb", "values": [1, 2]})
+        db.add(event)
+        db.commit()
+        event_id = event.id
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(204)
+
+    with caplog.at_level(logging.DEBUG), httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        worker.deliver_event(*worker.claim_events()[0], client=client)
+
+    request = requests[0]
+    assert request.headers["Content-Type"] == "application/json"
+    assert json.loads(request.content) == {
+        "id": str(event_id),
+        "event_type": "test.event",
+        "payload": {"name": "Zo\u00eb", "values": [1, 2]},
+    }
+    if secret is None:
+        assert worker.SIGNATURE_HEADER not in request.headers
+        return
+
+    signature = request.headers[worker.SIGNATURE_HEADER]
+    assert signature == "sha256=" + hmac.new(secret.encode(), request.content, hashlib.sha256).hexdigest()
+    assert secret not in caplog.text
+    assert signature.removeprefix("sha256=") not in caplog.text
