@@ -12,7 +12,7 @@ ON CONFLICT (id) DO NOTHING;
 CREATE TABLE IF NOT EXISTS api_credentials (
     id uuid PRIMARY KEY,
     tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    key_hash char(64) NOT NULL UNIQUE,
+    key_hash varchar(64) NOT NULL UNIQUE,
     key_prefix varchar(16) NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     revoked_at timestamptz
@@ -21,6 +21,7 @@ CREATE INDEX IF NOT EXISTS ix_api_credentials_tenant_id ON api_credentials (tena
 
 ALTER TABLE events ADD COLUMN IF NOT EXISTS tenant_id uuid;
 UPDATE events SET tenant_id = '00000000-0000-0000-0000-000000000001' WHERE tenant_id IS NULL;
+ALTER TABLE events ALTER COLUMN tenant_id SET DEFAULT '00000000-0000-0000-0000-000000000001';
 ALTER TABLE events ALTER COLUMN tenant_id SET NOT NULL;
 ALTER TABLE events ADD CONSTRAINT fk_events_tenant_id FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE RESTRICT;
 DROP INDEX IF EXISTS ix_events_idempotency_key;
@@ -31,6 +32,7 @@ CREATE INDEX IF NOT EXISTS ix_events_tenant_created_id ON events (tenant_id, cre
 
 ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS tenant_id uuid;
 UPDATE audit_logs SET tenant_id = '00000000-0000-0000-0000-000000000001' WHERE tenant_id IS NULL;
+ALTER TABLE audit_logs ALTER COLUMN tenant_id SET DEFAULT '00000000-0000-0000-0000-000000000001';
 ALTER TABLE audit_logs ALTER COLUMN tenant_id SET NOT NULL;
 ALTER TABLE audit_logs ADD CONSTRAINT fk_audit_logs_tenant_id FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE RESTRICT;
 ALTER TABLE audit_logs DROP CONSTRAINT IF EXISTS ck_audit_logs_action;
@@ -56,7 +58,7 @@ CREATE TABLE IF NOT EXISTS data_jobs (
     attempts integer NOT NULL DEFAULT 0,
     resources_processed jsonb NOT NULL DEFAULT '{}'::jsonb,
     artifact_path text,
-    artifact_sha256 char(64),
+    artifact_sha256 varchar(64),
     artifact_bytes bigint,
     expires_at timestamptz,
     failure_code varchar(64),

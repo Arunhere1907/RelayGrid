@@ -151,6 +151,7 @@ class AuditLog(Base):
         ),
         Index("ix_audit_logs_occurred_at_id", text("occurred_at DESC"), "id"),
         Index("ix_audit_logs_resource", "resource_type", "resource_id"),
+        Index("ix_audit_logs_tenant_occurred_id", "tenant_id", text("occurred_at DESC"), "id"),
     )
 
     id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)

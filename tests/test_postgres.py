@@ -76,7 +76,11 @@ def test_migrated_tables_match_the_models(postgres):
 def test_audit_log_indexes_and_immutability(postgres):
     engine = postgres.kw["bind"]
     indexes = {index["name"] for index in inspect(engine).get_indexes("audit_logs")}
-    assert indexes == {"ix_audit_logs_occurred_at_id", "ix_audit_logs_resource"}
+    assert indexes == {
+        "ix_audit_logs_occurred_at_id",
+        "ix_audit_logs_resource",
+        "ix_audit_logs_tenant_occurred_id",
+    }
 
     with postgres() as db:
         original_id = uuid4()

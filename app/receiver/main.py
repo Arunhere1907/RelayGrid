@@ -537,8 +537,10 @@ def create_tenant(
         key_hash=hashlib.sha256(raw_key.encode("utf-8")).hexdigest(),
         key_prefix=raw_key[:12],
     )
-    db.add_all([tenant, credential])
+    db.add(tenant)
     try:
+        db.flush()
+        db.add(credential)
         db.commit()
     except IntegrityError:
         db.rollback()
