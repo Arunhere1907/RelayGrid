@@ -1,3 +1,4 @@
+import base64
 import hmac
 import json
 import logging
@@ -6,25 +7,24 @@ import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from enum import StrEnum
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
-from sqlalchemy import String, cast, func, or_, select, text
+from sqlalchemy import String, and_, cast, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import telemetry
 from app.delivery.errors import DeliveryErrorCode
 from app.db.database import get_db
-from app.db.models import DeliveryAttempt, Event
+from app.db.models import AuditLog, DeliveryAttempt, Event
 from app.metrics import (
     EVENTS_INGESTED_TOTAL,
     EVENTS_REPLAYED_TOTAL,
@@ -34,6 +34,18 @@ from app.metrics import (
     render_metrics,
 )
 from app.receiver.console_api import create_console_router
+from app.receiver.errors import (
+    ErrorEnvelope,
+    install_error_openapi_schema,
+    register_error_handlers,
+    resolve_request_id,
+)
+from app.receiver.schema_api import (
+    MAX_VERSION,
+    SCHEMA_ID_PATTERN,
+    create_schema_router,
+    validate_against_schema,
+)
 from app.settings import get_settings
 
 
@@ -206,25 +218,27 @@ app.add_middleware(
 EventStatus = Literal["pending", "processing", "retry_scheduled", "delivered", "failed"]
 
 
-@app.exception_handler(RequestValidationError)
-async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    errors = exc.errors()
-    for error in errors:
-        if error.get("type") == "payload_too_large":
-            return JSONResponse(
-                status_code=413,
-                content={"detail": "Event payload exceeds configured size limit"},
-            )
-    sanitized = []
-    for error in errors:
-        item = {key: value for key, value in error.items() if key != "input"}
-        if error.get("type") != "invalid_json_number":
-            item["input"] = error.get("input")
-        sanitized.append(item)
-    return JSONResponse(
-        status_code=422,
-        content={"detail": sanitized},
-    )
+class AuditAction(StrEnum):
+    EVENT_REPLAYED = "event.replayed"
+    DESTINATION_CREATED = "destination.created"
+    DESTINATION_UPDATED = "destination.updated"
+    DESTINATION_DELETED = "destination.deleted"
+    SECRET_ROTATED = "secret.rotated"
+    API_KEY_REVOKED = "api_key.revoked"
+
+
+AUDIT_METADATA_ALLOWLIST = {
+    AuditAction.EVENT_REPLAYED: frozenset({"original_event_id", "replayed_event_id"}),
+    AuditAction.DESTINATION_CREATED: frozenset(),
+    AuditAction.DESTINATION_UPDATED: frozenset(),
+    AuditAction.DESTINATION_DELETED: frozenset(),
+    AuditAction.SECRET_ROTATED: frozenset(),
+    AuditAction.API_KEY_REVOKED: frozenset(),
+}
+
+
+register_error_handlers(app)
+install_error_openapi_schema(app)
 
 
 class EventCreate(BaseModel):
@@ -232,6 +246,16 @@ class EventCreate(BaseModel):
 
     event_type: str = Field(min_length=1, max_length=255)
     payload: dict[str, Any]
+    schema_id: str | None = Field(default=None, pattern=SCHEMA_ID_PATTERN)
+    schema_version: int | None = Field(default=None, ge=1, le=MAX_VERSION)
+
+    @model_validator(mode="after")
+    def version_needs_schema(self):
+        if self.schema_version is not None and self.schema_id is None:
+            raise PydanticCustomError(
+                "schema_id_required", "schema_version requires schema_id"
+            )
+        return self
 
     @field_validator("payload")
     @classmethod
@@ -270,10 +294,32 @@ class EventResponse(BaseModel):
     last_error: str | None = None
     error_code: DeliveryErrorCode | None = None
     request_id: str | None = None
+    schema_id: str | None = None
+    schema_version: int | None = None
 
 
 class EventPage(BaseModel):
     items: list[EventResponse]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool = False
+    next_cursor: str | None = None
+
+
+class AuditLogResponse(BaseModel):
+    id: UUID
+    occurred_at: datetime
+    action: AuditAction
+    resource_type: str
+    resource_id: str
+    actor_id: str | None
+    request_id: str | None
+    metadata: dict[str, str]
+
+
+class AuditLogPage(BaseModel):
+    items: list[AuditLogResponse]
     total: int
     limit: int
     offset: int
@@ -309,10 +355,7 @@ async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
 
 
 def request_id_for(request: Request) -> str:
-    if request_id := getattr(request.state, "request_id", None):
-        return request_id
-    incoming = request.headers.get("x-request-id", "")
-    return incoming if re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", incoming) else str(uuid4())
+    return resolve_request_id(request)
 
 
 def canonical_payload(payload: dict[str, Any]) -> str:
@@ -323,21 +366,65 @@ def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
     return (
         existing.event_type == event_data.event_type
         and canonical_payload(existing.payload) == canonical_payload(event_data.payload)
+        and existing.schema_id == event_data.schema_id
+        # A retry that names no version keeps the one the event was accepted with.
+        and event_data.schema_version in (None, existing.schema_version)
     )
 
 
-def save_event(db: Session, event: Event, replay_of: Event | None = None) -> None:
+def make_audit_log(
+    *,
+    action: AuditAction,
+    resource_type: str,
+    resource_id: str,
+    request_id: str | None,
+    metadata: dict[str, str] | None = None,
+) -> AuditLog:
+    """Build an audit row after validating the action's safe metadata keys."""
+    details = metadata or {}
+    allowed_keys = AUDIT_METADATA_ALLOWLIST[action]
+    if not set(details).issubset(allowed_keys):
+        raise ValueError("audit metadata contains an unsupported field")
+    if any(not isinstance(value, str) or len(value) > 255 for value in details.values()):
+        raise ValueError("audit metadata values must be bounded strings")
+    if len(resource_type) > 64 or len(resource_id) > 255:
+        raise ValueError("audit resource identity exceeds its storage limit")
+    if action is AuditAction.EVENT_REPLAYED:
+        try:
+            UUID(resource_id)
+            for value in details.values():
+                UUID(value)
+        except ValueError as exc:
+            raise ValueError("event replay audit metadata may contain only event IDs") from exc
+    return AuditLog(
+        action=action.value,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        actor_id=None,
+        request_id=request_id,
+        audit_metadata=details,
+    )
+
+
+def save_event(
+    db: Session,
+    event: Event,
+    replay_of: Event | None = None,
+    audit_log: AuditLog | None = None,
+) -> None:
     """Store the event with the trace that its deliveries will continue."""
     links = telemetry.links(replay_of.traceparent) if replay_of else []
     with telemetry.span("relaygrid.accept", SpanKind.PRODUCER, links=links) as span:
         event.traceparent = telemetry.traceparent()
         db.add(event)
+        if audit_log is not None:
+            db.add(audit_log)
         db.commit()
         db.refresh(event)
         span.set_attribute("relaygrid.event.id", str(event.id))
 
 
-@app.get("/health")
+@app.get("/health", responses={503: {"model": ErrorEnvelope}})
 def health_check(db: Session = Depends(get_db)):
     try:
         with suppress_instrumentation():
@@ -347,7 +434,7 @@ def health_check(db: Session = Depends(get_db)):
     return {"status": "healthy", "database": "connected"}
 
 
-@app.get("/ready")
+@app.get("/ready", responses={503: {"model": ErrorEnvelope}})
 def readiness_check(db: Session = Depends(get_db)):
     try:
         with suppress_instrumentation():
@@ -355,7 +442,8 @@ def readiness_check(db: Session = Depends(get_db)):
                 text(
                     "SELECT id, event_type, payload, status, attempts, next_attempt_at, "
                     "last_error, created_at, delivered_at, idempotency_key, request_id, "
-                    "processing_started_at, traceparent FROM events LIMIT 1"
+                    "processing_started_at, traceparent, schema_id, schema_version "
+                    "FROM events LIMIT 1"
                 )
             )
             db.execute(
@@ -377,7 +465,17 @@ def metrics_endpoint():
     return Response(content=payload, media_type=content_type)
 
 
-@app.post("/v1/events", response_model=EventResponse, status_code=202)
+@app.post(
+    "/v1/events",
+    response_model=EventResponse,
+    status_code=202,
+    responses={
+        401: {"model": ErrorEnvelope},
+        409: {"model": ErrorEnvelope},
+        413: {"model": ErrorEnvelope},
+        422: {"model": ErrorEnvelope},
+    },
+)
 def create_event(
     event_data: EventCreate,
     request: Request,
@@ -399,6 +497,8 @@ def create_event(
             last_error=value.last_error,
             error_code=value.error_code,
             request_id=value.request_id,
+            schema_id=value.schema_id,
+            schema_version=value.schema_version,
         )
 
     def record_ingestion(outcome: str) -> None:
@@ -424,7 +524,15 @@ def create_event(
             record_ingestion("duplicate")
             return schema(existing)
 
+    schema_version = None
+    if event_data.schema_id is not None:
+        schema_version = validate_against_schema(
+            db, event_data.schema_id, event_data.schema_version, event_data.payload
+        )
+
     event = Event(
+        schema_id=event_data.schema_id,
+        schema_version=schema_version,
         event_type=event_data.event_type,
         payload=event_data.payload,
         idempotency_key=idempotency_key,
@@ -460,7 +568,52 @@ def create_event(
     return schema(event)
 
 
-@app.get("/v1/events", response_model=EventPage)
+def _normalize_event_timestamp(value: datetime | None, field_name: str) -> datetime | None:
+    """Require timezone-aware timestamps and normalize them to UTC."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "type": "value_error",
+                    "loc": ["query", field_name],
+                    "msg": "Timezone-aware timestamp required",
+                }
+            ],
+        )
+    return value.astimezone(timezone.utc)
+
+
+def _encode_cursor(payload: dict) -> str:
+    raw = json.dumps(payload, sort_keys=True, default=str).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _decode_cursor(token: str) -> dict:
+    try:
+        padded = token + "=" * (-len(token) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode())
+        value = json.loads(raw)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+        ) from exc
+    if not isinstance(value, dict):
+        raise HTTPException(
+            status_code=422,
+            detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+        )
+    return value
+
+
+@app.get(
+    "/v1/events",
+    response_model=EventPage,
+    responses={401: {"model": ErrorEnvelope}, 422: {"model": ErrorEnvelope}},
+)
 def list_events(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -470,9 +623,56 @@ def list_events(
     created_after: Annotated[datetime | None, Query()] = None,
     created_before: Annotated[datetime | None, Query()] = None,
     sort: Annotated[Literal["newest", "oldest", "attempts_desc"], Query()] = "newest",
+    cursor: Annotated[str | None, Query()] = None,
     db: Session = Depends(get_db),
     _: None = Depends(require_api_key),
 ):
+    created_after = _normalize_event_timestamp(created_after, "created_after")
+    created_before = _normalize_event_timestamp(created_before, "created_before")
+    if created_after is not None and created_before is not None and created_after > created_before:
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "type": "value_error",
+                    "loc": ["query"],
+                    "msg": "created_after must not be later than created_before",
+                }
+            ],
+        )
+    current_filters = {
+        "status": status,
+        "event_type": event_type,
+        "q": (q.strip() if q and q.strip() else None),
+        "created_after": created_after.isoformat() if created_after is not None else None,
+        "created_before": created_before.isoformat() if created_before is not None else None,
+    }
+
+    cursor_payload = None
+    if cursor is not None:
+        cursor_payload = _decode_cursor(cursor)
+        if cursor_payload.get("v") != 1:
+            raise HTTPException(
+                status_code=422,
+                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+            )
+        if cursor_payload.get("sort") != sort:
+            raise HTTPException(
+                status_code=422,
+                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Cursor does not match sort"}],
+            )
+        cursor_filters = cursor_payload.get("filters")
+        if not isinstance(cursor_filters, dict) or cursor_filters != current_filters:
+            raise HTTPException(
+                status_code=422,
+                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Cursor does not match filters"}],
+            )
+        if not isinstance(cursor_payload.get("last"), dict):
+            raise HTTPException(
+                status_code=422,
+                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+            )
+
     query = select(Event)
     count_query = select(func.count()).select_from(Event)
     if status:
@@ -498,6 +698,41 @@ def list_events(
         query = query.where(Event.created_at <= created_before)
         count_query = count_query.where(Event.created_at <= created_before)
 
+    if cursor_payload is not None:
+        last = cursor_payload["last"]
+        try:
+            if sort in ("newest", "oldest"):
+                last_created = datetime.fromisoformat(last["created_at"])
+                last_id = UUID(last["id"])
+            else:
+                last_attempts = int(last["attempts"])
+                last_created = datetime.fromisoformat(last["created_at"])
+                last_id = UUID(last["id"])
+        except (KeyError, ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=[{"type": "value_error", "loc": ["query", "cursor"], "msg": "Invalid cursor"}],
+            ) from exc
+
+        if sort == "newest":
+            query = query.where(
+                or_(Event.created_at < last_created, and_(Event.created_at == last_created, Event.id < last_id))
+            )
+        elif sort == "oldest":
+            query = query.where(
+                or_(Event.created_at > last_created, and_(Event.created_at == last_created, Event.id > last_id))
+            )
+        elif sort == "attempts_desc":
+            query = query.where(
+                or_(
+                    Event.attempts < last_attempts,
+                    and_(
+                        Event.attempts == last_attempts,
+                        or_(Event.created_at < last_created, and_(Event.created_at == last_created, Event.id < last_id)),
+                    ),
+                )
+            )
+
     if sort == "oldest":
         ordering = (Event.created_at.asc(), Event.id.asc())
     elif sort == "attempts_desc":
@@ -505,7 +740,27 @@ def list_events(
     else:
         ordering = (Event.created_at.desc(), Event.id.desc())
 
-    items = db.scalars(query.order_by(*ordering).limit(limit).offset(offset)).all()
+    fetch_limit = limit + 1
+    fetch_offset = 0 if cursor_payload is not None else offset
+    rows = db.scalars(query.order_by(*ordering).limit(fetch_limit).offset(fetch_offset)).all()
+    has_more = len(rows) > limit
+    page_rows = list(rows[:limit])
+
+    next_cursor = None
+    if has_more and page_rows:
+        last_event = page_rows[-1]
+        if sort in ("newest", "oldest"):
+            last_payload = {"created_at": last_event.created_at.isoformat(), "id": str(last_event.id)}
+        else:
+            last_payload = {
+                "attempts": last_event.attempts,
+                "created_at": last_event.created_at.isoformat(),
+                "id": str(last_event.id),
+            }
+        next_cursor = _encode_cursor(
+            {"v": 1, "sort": sort, "filters": current_filters, "last": last_payload}
+        )
+
     return EventPage(
         items=[
             EventResponse(
@@ -520,16 +775,24 @@ def list_events(
                 last_error=event.last_error,
                 error_code=event.error_code,
                 request_id=event.request_id,
+                schema_id=event.schema_id,
+                schema_version=event.schema_version,
             )
-            for event in items
+            for event in page_rows
         ],
         total=db.scalar(count_query) or 0,
         limit=limit,
         offset=offset,
+        has_more=has_more,
+        next_cursor=next_cursor,
     )
 
 
-@app.get("/v1/events/{event_id}", response_model=EventResponse)
+@app.get(
+    "/v1/events/{event_id}",
+    response_model=EventResponse,
+    responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}},
+)
 def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(require_api_key)):
     event = db.get(Event, event_id)
     if event is None:
@@ -546,10 +809,16 @@ def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(r
         last_error=event.last_error,
         error_code=event.error_code,
         request_id=event.request_id,
+        schema_id=event.schema_id,
+        schema_version=event.schema_version,
     )
 
 
-@app.get("/v1/events/{event_id}/attempts", response_model=list[AttemptResponse])
+@app.get(
+    "/v1/events/{event_id}/attempts",
+    response_model=list[AttemptResponse],
+    responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}},
+)
 def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(require_api_key)):
     if db.get(Event, event_id) is None:
         raise HTTPException(status_code=404, detail="Event not found")
@@ -573,7 +842,67 @@ def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depen
     ]
 
 
-@app.post("/v1/events/{event_id}/replay", response_model=EventResponse, status_code=202)
+@app.get(
+    "/v1/audit-logs",
+    response_model=AuditLogPage,
+    responses={401: {"model": ErrorEnvelope}, 422: {"model": ErrorEnvelope}},
+)
+def list_audit_logs(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    action: AuditAction | None = Query(default=None),
+    resource_id: Annotated[str | None, Query(max_length=255)] = None,
+    occurred_after: datetime | None = Query(default=None),
+    occurred_before: datetime | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_api_key),
+):
+    query = select(AuditLog)
+    count_query = select(func.count()).select_from(AuditLog)
+    if action is not None:
+        query = query.where(AuditLog.action == action.value)
+        count_query = count_query.where(AuditLog.action == action.value)
+    if resource_id is not None:
+        query = query.where(AuditLog.resource_id == resource_id)
+        count_query = count_query.where(AuditLog.resource_id == resource_id)
+    if occurred_after is not None:
+        query = query.where(AuditLog.occurred_at >= occurred_after)
+        count_query = count_query.where(AuditLog.occurred_at >= occurred_after)
+    if occurred_before is not None:
+        query = query.where(AuditLog.occurred_at <= occurred_before)
+        count_query = count_query.where(AuditLog.occurred_at <= occurred_before)
+
+    records = db.scalars(
+        query.order_by(AuditLog.occurred_at.desc(), AuditLog.id.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return AuditLogPage(
+        items=[
+            AuditLogResponse(
+                id=record.id,
+                occurred_at=record.occurred_at,
+                action=record.action,
+                resource_type=record.resource_type,
+                resource_id=record.resource_id,
+                actor_id=record.actor_id,
+                request_id=record.request_id,
+                metadata=record.audit_metadata,
+            )
+            for record in records
+        ],
+        total=db.scalar(count_query) or 0,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.post(
+    "/v1/events/{event_id}/replay",
+    response_model=EventResponse,
+    status_code=202,
+    responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}},
+)
 def replay_event(
     event_id: UUID,
     request: Request,
@@ -588,9 +917,27 @@ def replay_event(
         raise HTTPException(status_code=404, detail="Event not found")
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id
-    replay = Event(event_type=original.event_type, payload=original.payload, request_id=request_id)
+    replay = Event(
+        id=uuid4(),
+        event_type=original.event_type,
+        payload=original.payload,
+        request_id=request_id,
+        # The payload was validated when it was accepted; keep that record.
+        schema_id=original.schema_id,
+        schema_version=original.schema_version,
+    )
+    audit_log = make_audit_log(
+        action=AuditAction.EVENT_REPLAYED,
+        resource_type="event",
+        resource_id=str(original.id),
+        request_id=request_id,
+        metadata={
+            "original_event_id": str(original.id),
+            "replayed_event_id": str(replay.id),
+        },
+    )
     try:
-        save_event(db, replay, replay_of=original)
+        save_event(db, replay, replay_of=original, audit_log=audit_log)
     except SQLAlchemyError:
         db.rollback()
         logger.exception("event_persist_failed", extra={"fields": {"request_id": request_id}})
@@ -609,6 +956,8 @@ def replay_event(
         last_error=replay.last_error,
         error_code=replay.error_code,
         request_id=replay.request_id,
+        schema_id=replay.schema_id,
+        schema_version=replay.schema_version,
     )
 
 
@@ -619,6 +968,7 @@ def test_webhook(payload: dict[str, Any]):
     return {"received": True, "message": "Webhook successfully delivered"}
 
 
+app.include_router(create_schema_router(require_api_key))
 app.include_router(
     create_console_router(
         auth_dependency=require_api_key,
