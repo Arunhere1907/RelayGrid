@@ -12,9 +12,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -35,6 +33,12 @@ from app.metrics import (
     render_metrics,
 )
 from app.receiver.console_api import create_console_router
+from app.receiver.errors import (
+    ErrorEnvelope,
+    install_error_openapi_schema,
+    register_error_handlers,
+    resolve_request_id,
+)
 from app.settings import get_settings
 
 
@@ -226,25 +230,8 @@ AUDIT_METADATA_ALLOWLIST = {
 }
 
 
-@app.exception_handler(RequestValidationError)
-async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    errors = exc.errors()
-    for error in errors:
-        if error.get("type") == "payload_too_large":
-            return JSONResponse(
-                status_code=413,
-                content={"detail": "Event payload exceeds configured size limit"},
-            )
-    sanitized = []
-    for error in errors:
-        item = {key: value for key, value in error.items() if key != "input"}
-        if error.get("type") != "invalid_json_number":
-            item["input"] = error.get("input")
-        sanitized.append(item)
-    return JSONResponse(
-        status_code=422,
-        content={"detail": sanitized},
-    )
+register_error_handlers(app)
+install_error_openapi_schema(app)
 
 
 class EventCreate(BaseModel):
@@ -347,10 +334,7 @@ async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
 
 
 def request_id_for(request: Request) -> str:
-    if request_id := getattr(request.state, "request_id", None):
-        return request_id
-    incoming = request.headers.get("x-request-id", "")
-    return incoming if re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", incoming) else str(uuid4())
+    return resolve_request_id(request)
 
 
 def canonical_payload(payload: dict[str, Any]) -> str:
@@ -416,7 +400,7 @@ def save_event(
         span.set_attribute("relaygrid.event.id", str(event.id))
 
 
-@app.get("/health")
+@app.get("/health", responses={503: {"model": ErrorEnvelope}})
 def health_check(db: Session = Depends(get_db)):
     try:
         with suppress_instrumentation():
@@ -426,7 +410,7 @@ def health_check(db: Session = Depends(get_db)):
     return {"status": "healthy", "database": "connected"}
 
 
-@app.get("/ready")
+@app.get("/ready", responses={503: {"model": ErrorEnvelope}})
 def readiness_check(db: Session = Depends(get_db)):
     try:
         with suppress_instrumentation():
@@ -456,7 +440,17 @@ def metrics_endpoint():
     return Response(content=payload, media_type=content_type)
 
 
-@app.post("/v1/events", response_model=EventResponse, status_code=202)
+@app.post(
+    "/v1/events",
+    response_model=EventResponse,
+    status_code=202,
+    responses={
+        401: {"model": ErrorEnvelope},
+        409: {"model": ErrorEnvelope},
+        413: {"model": ErrorEnvelope},
+        422: {"model": ErrorEnvelope},
+    },
+)
 def create_event(
     event_data: EventCreate,
     request: Request,
@@ -579,7 +573,11 @@ def _decode_cursor(token: str) -> dict:
     return value
 
 
-@app.get("/v1/events", response_model=EventPage)
+@app.get(
+    "/v1/events",
+    response_model=EventPage,
+    responses={401: {"model": ErrorEnvelope}, 422: {"model": ErrorEnvelope}},
+)
 def list_events(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -751,7 +749,11 @@ def list_events(
     )
 
 
-@app.get("/v1/events/{event_id}", response_model=EventResponse)
+@app.get(
+    "/v1/events/{event_id}",
+    response_model=EventResponse,
+    responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}},
+)
 def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(require_api_key)):
     event = db.get(Event, event_id)
     if event is None:
@@ -770,7 +772,11 @@ def get_event(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(r
     )
 
 
-@app.get("/v1/events/{event_id}/attempts", response_model=list[AttemptResponse])
+@app.get(
+    "/v1/events/{event_id}/attempts",
+    response_model=list[AttemptResponse],
+    responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}},
+)
 def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depends(require_api_key)):
     if db.get(Event, event_id) is None:
         raise HTTPException(status_code=404, detail="Event not found")
@@ -793,7 +799,11 @@ def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depen
     ]
 
 
-@app.get("/v1/audit-logs", response_model=AuditLogPage)
+@app.get(
+    "/v1/audit-logs",
+    response_model=AuditLogPage,
+    responses={401: {"model": ErrorEnvelope}, 422: {"model": ErrorEnvelope}},
+)
 def list_audit_logs(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -844,7 +854,12 @@ def list_audit_logs(
     )
 
 
-@app.post("/v1/events/{event_id}/replay", response_model=EventResponse, status_code=202)
+@app.post(
+    "/v1/events/{event_id}/replay",
+    response_model=EventResponse,
+    status_code=202,
+    responses={401: {"model": ErrorEnvelope}, 404: {"model": ErrorEnvelope}},
+)
 def replay_event(
     event_id: UUID,
     request: Request,

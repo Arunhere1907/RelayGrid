@@ -220,21 +220,47 @@ Returns `202 Accepted` with the newly created `EventResponse`:
 
 #### Common error responses
 
+All API error responses use a standardized envelope with `error.code`, `error.message`, `error.request_id` (matching `X-Request-ID`), and optional sanitized `error.details` for validation errors:
+
 - **`401 Unauthorized`** — missing or invalid `X-API-Key` when `RELAYGRID_API_KEY` is set:
   ```json
-  { "detail": "Invalid or missing API key" }
+  {
+    "error": {
+      "code": "unauthorized",
+      "message": "Invalid or missing API key",
+      "request_id": "req-001"
+    }
+  }
   ```
 - **`422 Unprocessable Entity`** — invalid `Idempotency-Key` format:
   ```json
-  { "detail": "Invalid Idempotency-Key" }
+  {
+    "error": {
+      "code": "validation_error",
+      "message": "Invalid Idempotency-Key",
+      "request_id": "req-001"
+    }
+  }
   ```
 - **`404 Not Found`** — unknown `event_id` on inspection, attempts, or replay:
   ```json
-  { "detail": "Event not found" }
+  {
+    "error": {
+      "code": "not_found",
+      "message": "Event not found",
+      "request_id": "req-001"
+    }
+  }
   ```
 - **`413 Payload Too Large`** — serialized payload exceeds `MAX_EVENT_PAYLOAD_BYTES`:
   ```json
-  { "detail": "Event payload exceeds configured size limit" }
+  {
+    "error": {
+      "code": "payload_too_large",
+      "message": "Event payload exceeds configured size limit",
+      "request_id": "req-001"
+    }
+  }
   ```
 
 ### Event inspection and replay
@@ -329,7 +355,11 @@ contents. A malformed key is rejected with `422` and:
 
 ```json
 {
-  "detail": "Invalid Idempotency-Key"
+  "error": {
+    "code": "validation_error",
+    "message": "Invalid Idempotency-Key",
+    "request_id": "checkout-req-1"
+  }
 }
 ```
 
@@ -340,28 +370,36 @@ When `RELAYGRID_API_KEY` is set, a missing or wrong `X-API-Key` returns
 
 ```json
 {
-  "detail": "Invalid or missing API key"
+  "error": {
+    "code": "unauthorized",
+    "message": "Invalid or missing API key",
+    "request_id": "checkout-req-1"
+  }
 }
 ```
 
 A body that fails validation, for example a missing `payload`, returns
-`422` with FastAPI's field-level detail:
+`422` with sanitized field-level `details` (raw submitted values are never echoed):
 
 ```json
 {
-  "detail": [
-    {
-      "type": "missing",
-      "loc": ["body", "payload"],
-      "msg": "Field required",
-      "input": {"event_type": "payment.succeeded"}
-    }
-  ]
+  "error": {
+    "code": "validation_error",
+    "message": "Request validation failed",
+    "request_id": "checkout-req-1",
+    "details": [
+      {
+        "loc": ["body", "payload"],
+        "msg": "Field required",
+        "type": "missing"
+      }
+    ]
+  }
 }
 ```
 
 An event payload larger than `MAX_EVENT_PAYLOAD_BYTES` returns `413` with
-`{"detail": "Event payload exceeds configured size limit"}`.
+`code: "payload_too_large"` and `message: "Event payload exceeds configured size limit"`.
 
 #### Inspect an event and its attempts
 
@@ -373,7 +411,7 @@ curl http://127.0.0.1:8001/v1/events/3fa85f64-5717-4562-b3fc-2c963f66afa6/attemp
 `GET /v1/events/{event_id}` returns `200` with the same event shape as
 creation, reflecting the current `status`, `attempts`, `delivered_at`,
 `next_attempt_at` and `last_error`. An unknown id returns `404` with
-`{"detail": "Event not found"}`.
+`error.code = "not_found"` and `error.message = "Event not found"`.
 
 `GET /v1/events/{event_id}/attempts` returns `200` with a JSON array of
 delivery attempts in attempt order (an empty array before the first
@@ -410,7 +448,7 @@ original `event_type` and `payload`, `status` `pending`, `attempts` `0`,
 and a fresh `request_id` (also returned in the `X-Request-ID` header). The
 new event does not reuse the original event's idempotency key, and the
 original event is left unchanged. An unknown id returns `404` with
-`{"detail": "Event not found"}`.
+`error.code = "not_found"` and `error.message = "Event not found"`.
 
 ## Local development
 
