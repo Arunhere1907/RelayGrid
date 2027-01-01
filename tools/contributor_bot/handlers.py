@@ -9,7 +9,7 @@ from typing import Any
 
 from .commands import extract_linked_issues, parse_command
 from .config import BotConfig
-from .github_client import GitHubClient
+from .github_client import GitHubAPIError, GitHubClient, RateLimitError
 from .markers import find_marker_comment, format_marker, has_marker
 from .policy import (
     classify_issue,
@@ -124,6 +124,46 @@ def _earliest_claim_winner(
 
 
 
+def _claim_guide_body() -> str:
+    """Build the canonical contributor claim-guide comment shared by new issues and backfill."""
+    marker = format_marker(event="claim_guide")
+    return (
+        f"{marker}\n"
+        f"### Interested in contributing?\n\n"
+        f"You can request this issue yourself — no need to wait for a maintainer to assign it.\n\n"
+        f"- Comment **`/claim`** to request assignment. The bot checks availability and your active-assignment limit.\n"
+        f"- Comment **`/help`** to see all contributor commands.\n"
+        f"- Comment **`/status`** to check the issue and your current assignments.\n\n"
+        f"Please wait for the bot's assignment confirmation before starting work. If you need to step back later, use **`/unclaim`** so someone else can pick it up.\n"
+    )
+
+
+def _post_claim_guide_if_needed(
+    client: GitHubClient,
+    cfg: BotConfig,
+    issue: dict[str, Any],
+) -> ActionResult:
+    """Evaluate a single issue and post the claim guide once if eligible and unassigned."""
+    issue_number = issue.get("number")
+    if not issue_number or "pull_request" in issue:
+        return ActionResult(False, "missing_or_non_issue")
+    if issue.get("state") != "open":
+        return ActionResult(False, "issue_not_open", {"issue": issue_number})
+    if _assignees(issue):
+        return ActionResult(False, "issue_already_assigned", {"issue": issue_number})
+
+    classification = classify_issue(issue, cfg)
+    if not classification.eligible:
+        return ActionResult(False, "issue_not_claimable", {"issue": issue_number})
+
+    comments = client.list_issue_comments(issue_number)
+    if has_marker(comments, event="claim_guide"):
+        return ActionResult(False, "claim_guide_already_posted", {"issue": issue_number})
+
+    client.create_comment(issue_number, _claim_guide_body())
+    return ActionResult(True, "claim_guide_posted", {"issue": issue_number})
+
+
 def handle_issue_opened(
     client: GitHubClient,
     cfg: BotConfig,
@@ -140,31 +180,69 @@ def handle_issue_opened(
         return ActionResult(False, "missing_or_non_issue")
 
     issue = client.get_issue(issue_number)
-    if issue is None or issue.get("state") != "open":
+    if issue is None:
         return ActionResult(False, "issue_not_open", {"issue": issue_number})
-    if _assignees(issue):
-        return ActionResult(False, "issue_already_assigned", {"issue": issue_number})
+    return _post_claim_guide_if_needed(client, cfg, issue)
 
-    classification = classify_issue(issue, cfg)
-    if not classification.eligible:
-        return ActionResult(False, "issue_not_claimable", {"issue": issue_number})
 
-    comments = client.list_issue_comments(issue_number)
-    if has_marker(comments, event="claim_guide"):
-        return ActionResult(False, "claim_guide_already_posted", {"issue": issue_number})
+def handle_claim_guide_backfill(
+    client: GitHubClient,
+    cfg: BotConfig,
+) -> ActionResult:
+    """Post claim-guide comments on existing open, eligible, unassigned issues without duplicates.
 
-    marker = format_marker(event="claim_guide")
-    client.create_comment(
-        issue_number,
-        f"{marker}\n"
-        f"### Interested in contributing?\n\n"
-        f"You can request this issue yourself — no need to wait for a maintainer to assign it.\n\n"
-        f"- Comment **`/claim`** to request assignment. The bot checks availability and your active-assignment limit.\n"
-        f"- Comment **`/help`** to see all contributor commands.\n"
-        f"- Comment **`/status`** to check the issue and your current assignments.\n\n"
-        f"Please wait for the bot's assignment confirmation before starting work. If you need to step back later, use **`/unclaim`** so someone else can pick it up.\n",
+    Reuses the exact eligibility rules, message body, and `event=claim_guide` marker
+    from `handle_issue_opened()`. Never assigns contributors.
+    """
+    open_issues = client.list_issues(state="open")
+    posted: list[int] = []
+    skipped: dict[str, int] = {}
+    errors: list[dict[str, Any]] = []
+    rate_limited = False
+
+    def _record_skip(reason: str) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
+
+    for item in sorted(open_issues, key=lambda it: int(it.get("number") or 0)):
+        issue_number = item.get("number")
+        if not issue_number or "pull_request" in item:
+            _record_skip("missing_or_non_issue")
+            continue
+        try:
+            res = _post_claim_guide_if_needed(client, cfg, item)
+        except RateLimitError as exc:
+            logger.warning(
+                "claim_guide_backfill_rate_limited",
+                extra={"issue": issue_number, "status": exc.status},
+            )
+            errors.append({"issue": issue_number, "status": exc.status})
+            rate_limited = True
+            break
+        except GitHubAPIError as exc:
+            logger.warning(
+                "claim_guide_backfill_issue_error",
+                extra={"issue": issue_number, "status": exc.status},
+            )
+            errors.append({"issue": issue_number, "status": exc.status})
+            continue
+
+        if res.handled:
+            posted.append(int(issue_number))
+        else:
+            _record_skip(res.action)
+
+    return ActionResult(
+        handled=bool(posted),
+        action="claim_guide_backfill",
+        details={
+            "scanned": len(open_issues),
+            "posted_count": len(posted),
+            "posted": posted,
+            "skipped": skipped,
+            "errors": errors,
+            "rate_limited": rate_limited,
+        },
     )
-    return ActionResult(True, "claim_guide_posted", {"issue": issue_number})
 
 
 def handle_issue_comment(
