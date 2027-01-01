@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import logging
 import json
 import random
@@ -38,6 +40,8 @@ _settings = get_settings()
 _worker_settings = _settings.worker
 
 DELIVERY_URL = _worker_settings.delivery_url
+DELIVERY_SIGNING_SECRET = _worker_settings.delivery_signing_secret
+SIGNATURE_HEADER = "X-RelayGrid-Signature-V1"
 ALLOW_INSECURE_HTTP_DESTINATIONS = _worker_settings.allow_insecure_http_destinations
 DELIVERY_ALLOWED_HOSTS = _worker_settings.delivery_allowed_hosts
 BATCH_SIZE = _worker_settings.batch_size
@@ -72,6 +76,7 @@ class JsonFormatter(logging.Formatter):
             "duration_ms",
             "error",
             "delivery_url",
+            "signing_enabled",
             "max_attempts",
             "concurrency",
             "signal",
@@ -373,6 +378,16 @@ def build_delivery_client(policy: NetworkPolicy | None = None) -> httpx.Client:
     return httpx.Client(timeout=DELIVERY_TIMEOUT, follow_redirects=False, transport=transport)
 
 
+def serialize_envelope(envelope: dict[str, Any]) -> bytes:
+    """Encode the request body. These exact bytes are both signed and sent."""
+    return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def sign_body(body: bytes, secret: str) -> str:
+    """Return the V1 signature header value for a request body."""
+    return "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+
 def send_and_record(
     envelope: dict[str, Any], event_id: UUID, attempt_id: UUID, client: httpx.Client | None
 ) -> str | None:
@@ -385,8 +400,13 @@ def send_and_record(
     error: str | None = None
     retryable = True
 
+    body = serialize_envelope(envelope)
+    headers = {"Content-Type": "application/json"}
+    if DELIVERY_SIGNING_SECRET:
+        headers[SIGNATURE_HEADER] = sign_body(body, DELIVERY_SIGNING_SECRET)
+
     try:
-        with client.stream("POST", DELIVERY_URL, json=envelope) as response:
+        with client.stream("POST", DELIVERY_URL, content=body, headers=headers) as response:
             response_status = response.status_code
             if 200 <= response.status_code < 300:
                 retryable = False
@@ -474,7 +494,7 @@ def start_worker_metrics_server(port: int | None = None, addr: str | None = None
 def run_worker() -> None:
     logger.info(
         "worker_started",
-        extra={"delivery_url": DELIVERY_URL, "max_attempts": MAX_ATTEMPTS, "concurrency": WORKER_CONCURRENCY},
+        extra={"delivery_url": DELIVERY_URL, "signing_enabled": DELIVERY_SIGNING_SECRET is not None, "max_attempts": MAX_ATTEMPTS, "concurrency": WORKER_CONCURRENCY},
     )
     metrics_server = start_worker_metrics_server()
     next_retention_cleanup = 0.0
@@ -525,3 +545,4 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
     run_worker()
+    
