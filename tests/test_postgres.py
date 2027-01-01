@@ -358,7 +358,7 @@ def test_two_requests_with_one_idempotency_key_store_one_event(postgres):
         response = Response(status_code=202)  # what the route sets, a duplicate changes it
         request = Request({"type": "http", "method": "POST", "path": "/v1/events", "headers": []})
         with postgres() as db:
-            stored = receiver.create_event(body, request, response, idempotency_key="order-1", db=db, _=None)
+            stored = receiver.create_event(body, request, response, idempotency_key="order-1", db=db, principal=None)
         return stored.id, response.status_code
 
     with ThreadPoolExecutor(2) as pool:
@@ -423,7 +423,7 @@ def test_concurrent_same_idempotency_key_with_conflicting_payloads_returns_409(p
         request = Request({"type": "http", "method": "POST", "path": "/v1/events", "headers": []})
         with postgres() as db:
             try:
-                receiver.create_event(body, request, response, idempotency_key="conflict-race", db=db, _=None)
+                receiver.create_event(body, request, response, idempotency_key="conflict-race", db=db, principal=None)
                 return response.status_code
             except HTTPException as exc:
                 return exc.status_code

@@ -19,6 +19,7 @@ from prometheus_client import start_http_server
 from sqlalchemy import case, delete, func, or_, select
 
 from app import telemetry
+from app.data_jobs import cleanup_expired_exports, process_one_data_job
 from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
 from app.delivery.network_policy import NetworkPolicy, SSRFBlockedError, SSRFProtectedTransport
 from app.db.database import SessionLocal
@@ -516,6 +517,7 @@ def run_worker() -> None:
     )
     metrics_server = start_worker_metrics_server()
     next_retention_cleanup = 0.0
+    next_export_cleanup = 0.0
     try:
         with build_delivery_client() as client:
             telemetry.instrument_client(client)
@@ -533,8 +535,21 @@ def run_worker() -> None:
                                 extra={"error": type(exc).__name__},
                             )
                         next_retention_cleanup = monotonic_now + EVENT_RETENTION_INTERVAL_SECONDS
+                    if monotonic_now >= next_export_cleanup:
+                        try:
+                            cleaned = cleanup_expired_exports()
+                            if cleaned:
+                                logger.info("expired_export_cleanup", extra={"deleted": cleaned})
+                        except Exception as exc:
+                            logger.warning("expired_export_cleanup_failed", extra={"error": type(exc).__name__})
+                        next_export_cleanup = monotonic_now + 60
                     if metrics_enabled():
                         refresh_queue_metrics()
+                    try:
+                        data_job_worked = process_one_data_job()
+                    except Exception:
+                        data_job_worked = False
+                        logger.exception("data_job_worker_error")
                     claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
                     futures = [pool.submit(deliver_event, event_id, attempt_id, client) for event_id, attempt_id in claimed]
                     for future in as_completed(futures):
@@ -544,7 +559,7 @@ def run_worker() -> None:
                             if metrics_enabled():
                                 WORKER_DELIVERY_ERRORS_TOTAL.inc()
                             logger.exception("delivery_worker_error")
-                    if not claimed:
+                    if not claimed and not data_job_worked:
                         stopping.wait(POLL_INTERVAL)
     finally:
         if metrics_server is not None:
