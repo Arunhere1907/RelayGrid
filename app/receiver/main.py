@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import telemetry
+from app.delivery.errors import DeliveryErrorCode
 from app.db.database import get_db
 from app.db.models import AuditLog, DeliveryAttempt, Event
 from app.integrity import canonical_payload, payload_sha256, verify_payload
@@ -292,6 +293,7 @@ class EventResponse(BaseModel):
     delivered_at: datetime | None = None
     next_attempt_at: datetime | None = None
     last_error: str | None = None
+    error_code: DeliveryErrorCode | None = None
     request_id: str | None = None
     schema_id: str | None = None
     schema_version: int | None = None
@@ -343,6 +345,7 @@ class AttemptResponse(BaseModel):
     completed_at: datetime | None
     response_status: int | None
     error: str | None
+    error_code: DeliveryErrorCode | None
     duration_ms: int | None
     next_retry_at: datetime | None
 
@@ -790,6 +793,7 @@ def list_attempts(event_id: UUID, db: Session = Depends(get_db), _: None = Depen
             completed_at=attempt.completed_at,
             response_status=attempt.response_status,
             error=attempt.error,
+            error_code=attempt.error_code,
             duration_ms=attempt.duration_ms,
             next_retry_at=attempt.next_retry_at,
         )

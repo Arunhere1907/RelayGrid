@@ -138,6 +138,7 @@ First request returns `202 Accepted` with header `X-Request-ID: req-001`:
   "delivered_at": null,
   "next_attempt_at": null,
   "last_error": null,
+  "error_code": null,
   "request_id": "req-001"
 }
 ```
@@ -183,6 +184,7 @@ Returns `200 OK` with an array of `AttemptResponse` records ordered by `attempt_
     "completed_at": "2026-12-29T05:00:01.142000Z",
     "response_status": 200,
     "error": null,
+    "error_code": null,
     "duration_ms": 142,
     "next_retry_at": null
   }
@@ -495,7 +497,14 @@ curl http://127.0.0.1:8001/v1/events/3fa85f64-5717-4562-b3fc-2c963f66afa6/attemp
 
 `GET /v1/events/{event_id}` returns `200` with the same event shape as
 creation, reflecting the current `status`, `attempts`, `delivered_at`,
-`next_attempt_at` and `last_error`. An unknown id returns `404` with
+`next_attempt_at`, `last_error`, and nullable `error_code`. Error codes come
+from a fixed set of HTTP and transport categories, so they can be aggregated
+without including destination details. The bounded values are `http_3xx_redirect`,
+`http_408_timeout`, `http_425_too_early`, `http_429_rate_limited`,
+`http_4xx_client`, `http_5xx_server`, `connect_timeout`, `read_timeout`,
+`connect_error`, `dns_error`, `tls_error`, `network_error`, `lease_expired`,
+and `max_attempts_exhausted`. Write and connection-pool timeouts map to
+`network_error`. An unknown ID returns `404` with
 `error.code = "not_found"` and `error.message = "Event not found"`.
 
 `GET /v1/events/{event_id}/attempts` returns `200` with a JSON array of
@@ -512,6 +521,7 @@ attempt), for example after one failed delivery that will be retried:
     "completed_at": "2026-12-29T03:00:06Z",
     "response_status": 503,
     "error": "Destination returned HTTP 503",
+    "error_code": "http_5xx_server",
     "duration_ms": 812,
     "next_retry_at": "2026-12-29T03:01:06Z"
   }
@@ -566,6 +576,7 @@ target. Destination registration and fan-out are not implemented yet.
 |---|---|---|---|
 | `POSTGRES_PASSWORD` | (set in `.env`) | non-empty | Compose PostgreSQL/API/worker |
 | `DATABASE_URL` | local PostgreSQL URL in `.env.example` | required unless `DATABASE_HOST` + `DATABASE_PASSWORD` are set | Local API/worker processes |
+| `DELIVERY_SIGNING_SECRET` | unset (unsigned) | optional string | Worker [delivery signing](#delivery-signatures) |
 | `DATABASE_HOST` / `DATABASE_PORT` | unset / `5432` | `1..65535` for port | Component DB connection |
 | `DATABASE_USER` / `DATABASE_NAME` | `relaygrid` / `relaygrid` | non-empty | Component DB connection |
 | `RELAYGRID_API_KEY` | unset (no auth) | optional string | API: single-key `X-API-Key` check on `/v1` |
@@ -722,6 +733,68 @@ RelayGrid committed the result can cause a duplicate attempt.
 The worker supports bounded concurrent deliveries through
 `WORKER_CONCURRENCY` (default `4`). Each claimed row is locked and committed
 before any outbound network request begins.
+
+## Delivery Signatures
+
+When `DELIVERY_SIGNING_SECRET` is set, every delivery request, including
+retries and replays, carries:
+
+```text
+X-RelayGrid-Signature-V1: sha256=<64 lowercase hex characters>
+```
+
+When it is unset or blank, no signature header is sent and deliveries are
+otherwise unchanged. A receiver that expects signatures must reject requests
+without one.
+
+Generate a secret with `python -c "import secrets; print(secrets.token_hex(32))"`.
+Restart the worker after changing it.
+
+### Canonicalization
+
+V1 is HMAC-SHA256, keyed with the UTF-8 bytes of the secret string (do not
+hex-decode it), over the raw request body. The body is compact UTF-8 JSON, but
+receivers must not rely on that: verify the bytes exactly as received, **before**
+parsing. Re-serializing parsed JSON can change the bytes and fail verification.
+
+### Verify a signature
+
+```python
+import hashlib
+import hmac
+
+
+def verify(body: bytes, header: str, secrets: list[str]) -> bool:
+    return any(
+        hmac.compare_digest(
+            ("sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()).encode(),
+            header.encode(),
+        )
+        for secret in secrets
+    )
+
+
+body = b'{"id":"00000000-0000-0000-0000-000000000001","event_type":"user.created","payload":{"name":"Asha"}}'
+header = "sha256=2dbd00e7210f1d4ca52f1f797b69fa4ae5cf620e5d27b7f0f2179dfd2b2deab3"
+
+assert verify(body, header, ["example-secret-not-for-production"])
+assert not verify(body + b" ", header, ["example-secret-not-for-production"])
+```
+
+### Key rotation
+
+The worker signs with one secret at a time. To rotate without rejecting
+deliveries:
+
+1. Configure the receiver to accept both the old and the new secret.
+2. Change `DELIVERY_SIGNING_SECRET` and restart all workers.
+3. Once no worker uses the old secret, remove it from the receiver.
+
+If a secret is compromised, remove it from the receiver immediately and accept
+that requests will fail until both sides use the new one.
+
+A signature does not prevent replay: V1 has no signed timestamp or nonce. Use
+HTTPS, and make processing idempotent using the signed `id` field.
 
 ## Tracing
 
