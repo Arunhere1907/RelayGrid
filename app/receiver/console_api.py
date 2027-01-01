@@ -21,6 +21,7 @@ from app import telemetry
 from app.db.database import get_db
 from app.db.models import DeliveryAttempt, Event
 from app.metrics import metrics_enabled
+from app.receiver.errors import ErrorEnvelope
 from app.settings import get_settings
 
 RangeKey = Literal["24h", "7d", "30d"]
@@ -148,7 +149,11 @@ class SystemInfo(BaseModel):
 
 
 def create_console_router(*, auth_dependency, test_webhook_flag) -> APIRouter:
-    router = APIRouter(prefix="/v1", tags=["console"])
+    router = APIRouter(
+        prefix="/v1",
+        tags=["console"],
+        responses={401: {"model": ErrorEnvelope}},
+    )
 
     @router.get("/attempts", response_model=ConsoleAttemptPage)
     def list_all_attempts(
