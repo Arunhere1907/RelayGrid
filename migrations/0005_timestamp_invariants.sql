@@ -148,7 +148,7 @@ ALTER TABLE delivery_attempts
             AND next_retry_at >= completed_at
         )
         OR (
-            status IN ('delivered', 'failed', 'interrupted')
+            (status = 'delivered' OR status = 'failed' OR status = 'interrupted')
             AND completed_at IS NOT NULL
             AND completed_at >= started_at
             AND next_retry_at IS NULL

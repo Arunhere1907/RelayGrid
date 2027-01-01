@@ -99,7 +99,7 @@ class DeliveryAttempt(Base):
             "(status = 'processing' AND completed_at IS NULL AND next_retry_at IS NULL) "
             "OR (status = 'retry_scheduled' AND completed_at IS NOT NULL AND completed_at >= started_at "
             "AND next_retry_at IS NOT NULL AND next_retry_at >= completed_at) "
-            "OR (status IN ('delivered', 'failed', 'interrupted') AND completed_at IS NOT NULL "
+            "OR ((status = 'delivered' OR status = 'failed' OR status = 'interrupted') AND completed_at IS NOT NULL "
             "AND completed_at >= started_at AND next_retry_at IS NULL)",
             name="ck_delivery_attempts_timestamp_invariants",
         ),
