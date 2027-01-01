@@ -13,7 +13,13 @@ from typing import Any
 from .config import ConfigError, load_config
 from .dashboard import write_dashboard
 from .github_client import GitHubAPIError, GitHubClient
-from .handlers import handle_inactivity_sweep, handle_issue_comment, handle_issue_opened, handle_pull_request
+from .handlers import (
+    handle_claim_guide_backfill,
+    handle_inactivity_sweep,
+    handle_issue_comment,
+    handle_issue_opened,
+    handle_pull_request,
+)
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -70,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--mode",
         required=True,
-        choices=("issue_comment", "issue", "pull_request", "inactivity", "dashboard"),
+        choices=("issue_comment", "issue", "backfill_claim_guides", "pull_request", "inactivity", "dashboard"),
     )
     parser.add_argument("--event-path", default=os.getenv("GITHUB_EVENT_PATH"))
     parser.add_argument("--repo", default=os.getenv("GITHUB_REPOSITORY"))
@@ -97,6 +103,8 @@ def main(argv: list[str] | None = None) -> int:
             result = handle_issue_comment(client, cfg, _load_event_payload(args.event_path))
         elif args.mode == "issue":
             result = handle_issue_opened(client, cfg, _load_event_payload(args.event_path))
+        elif args.mode == "backfill_claim_guides":
+            result = handle_claim_guide_backfill(client, cfg)
         elif args.mode == "pull_request":
             result = handle_pull_request(client, cfg, _load_event_payload(args.event_path))
         elif args.mode == "inactivity":
@@ -116,6 +124,8 @@ def main(argv: list[str] | None = None) -> int:
         extra={"repo": repo, "event": args.mode, "action": result.action, "dry_run": dry_run},
     )
     print(json.dumps({"handled": result.handled, "action": result.action, "details": result.details, "dry_run": dry_run}))
+    if result.details.get("errors") or result.details.get("rate_limited"):
+        return 1
     return 0
 
 

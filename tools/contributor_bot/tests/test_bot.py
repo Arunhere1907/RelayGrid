@@ -23,6 +23,7 @@ from contributor_bot.config import ConfigError, parse_config  # noqa: E402
 from contributor_bot.dashboard import build_stats, render_dashboard_html  # noqa: E402
 from contributor_bot.github_client import GitHubAPIError, GitHubClient, RateLimitError, RetryConfig  # noqa: E402
 from contributor_bot.handlers import (  # noqa: E402
+    handle_claim_guide_backfill,
     handle_inactivity_sweep,
     handle_issue_comment,
     handle_issue_opened,
@@ -294,6 +295,158 @@ class ClaimAndOnboardingTests(unittest.TestCase):
         self.assertEqual(handle_issue_comment(gh, cfg, _comment_event(30, "alice", "/help", comment_id=603)).action, "help")
         self.assertEqual(handle_issue_comment(gh, cfg, _comment_event(30, "alice", "/unclaim", comment_id=604)).action, "unclaimed")
         self.assertEqual(gh.issues[30]["assignees"], [])
+
+
+class ClaimGuideBackfillTests(unittest.TestCase):
+    def test_backfill_posts_only_on_eligible_unassigned_open_issues_and_is_idempotent(self) -> None:
+        cfg = _make_cfg()
+        gh = FakeGitHubClient()
+        # Eligible unassigned open issues
+        gh.seed_issue(101, labels=["SWoC27", "enhancement", "Medium"])
+        gh.seed_issue(102, labels=["bug", "hard"])
+        # Already has claim-guide marker
+        gh.seed_issue(103, labels=["SWoC27"])
+        gh.seed_comment(103, "github-actions[bot]", "<!-- contributor-bot:v1 event=claim_guide -->\nExisting guide")
+        # Already assigned
+        gh.seed_issue(104, labels=["SWoC27"], assignees=["alice"])
+        # Closed issue
+        gh.seed_issue(105, state="closed", labels=["SWoC27"])
+        # Pull request masquerading in issues dict
+        pr_item = gh.seed_issue(106, labels=["SWoC27"])
+        pr_item["pull_request"] = {"url": "https://api.github.com/repos/Raizeo/RelayGrid/pulls/106"}
+        # Ineligible excluded label
+        gh.seed_issue(107, labels=["duplicate"])
+
+        # Capture canonical message from handle_issue_opened for parity check
+        gh_new = FakeGitHubClient()
+        gh_new.seed_issue(200, labels=["SWoC27"])
+        handle_issue_opened(gh_new, cfg, {"action": "opened", "issue": {"number": 200}})
+        expected_body = gh_new.comments[200][0]["body"]
+
+        first = handle_claim_guide_backfill(gh, cfg)
+        self.assertTrue(first.handled)
+        self.assertEqual(first.action, "claim_guide_backfill")
+        self.assertEqual(first.details["posted"], [101, 102])
+        self.assertEqual(first.details["posted_count"], 2)
+        self.assertEqual(first.details["skipped"]["claim_guide_already_posted"], 1)
+        self.assertEqual(first.details["skipped"]["issue_already_assigned"], 1)
+        self.assertEqual(first.details["skipped"]["issue_not_claimable"], 1)
+        self.assertEqual(first.details["errors"], [])
+        self.assertFalse(first.details["rate_limited"])
+        # Exact same message as issue-opened handler
+        self.assertEqual(gh.comments[101][0]["body"], expected_body)
+        self.assertEqual(gh.comments[102][0]["body"], expected_body)
+        # Never assigns contributors
+        assign_mutations = [m for m in gh.mutations if m[0] == "add_assignees"]
+        self.assertEqual(assign_mutations, [])
+        # Closed, assigned, PR, ineligible, and already-guided issues untouched
+        self.assertEqual(len(gh.comments[103]), 1)
+        self.assertEqual(gh.comments[104], [])
+        self.assertEqual(gh.comments[105], [])
+        self.assertEqual(gh.comments[106], [])
+        self.assertEqual(gh.comments[107], [])
+
+        # Repeated run creates zero duplicates
+        second = handle_claim_guide_backfill(gh, cfg)
+        self.assertFalse(second.handled)
+        self.assertEqual(second.details["posted"], [])
+        self.assertEqual(second.details["skipped"]["claim_guide_already_posted"], 3)
+        self.assertEqual(len(gh.comments[101]), 1)
+        self.assertEqual(len(gh.comments[102]), 1)
+
+    def test_backfill_paginates_across_multiple_pages_and_skips_prs(self) -> None:
+        cfg = _make_cfg()
+        client = GitHubClient("Raizeo/RelayGrid", "dummy-token", retry=RetryConfig(max_retries=0))
+
+        # Page 1: 100 items (99 PRs + 1 eligible issue #1)
+        page1 = [
+            {"number": i, "state": "open", "labels": [], "assignees": [], "pull_request": {"url": f"pr/{i}"}}
+            for i in range(2, 101)
+        ] + [{"number": 1, "state": "open", "labels": [{"name": "SWoC27"}], "assignees": []}]
+        # Page 2: 1 eligible issue #101 (short page terminates pagination)
+        page2 = [{"number": 101, "state": "open", "labels": [{"name": "bug"}], "assignees": []}]
+
+        responses = []
+        for payload in (page1, page2, [], {"id": 1}, [], {"id": 2}):
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.read.return_value = json.dumps(payload).encode("utf-8")
+            resp.headers = {}
+            responses.append(resp)
+
+        with mock.patch("urllib.request.urlopen", side_effect=responses) as patched:
+            res = handle_claim_guide_backfill(client, cfg)
+
+        self.assertEqual(res.details["scanned"], 2)
+        self.assertEqual(res.details["posted"], [1, 101])
+        # Verify both page=1 and page=2 were fetched
+        called_urls = [call.args[0].full_url for call in patched.call_args_list]
+        self.assertTrue(any("page=1" in u for u in called_urls))
+        self.assertTrue(any("page=2" in u for u in called_urls))
+
+    def test_backfill_handles_per_issue_api_error_and_continues(self) -> None:
+        cfg = _make_cfg()
+        gh = FakeGitHubClient()
+        gh.seed_issue(1, labels=["SWoC27"])
+        gh.seed_issue(2, labels=["SWoC27"])
+        gh.seed_issue(3, labels=["SWoC27"])
+
+        orig_create = gh.create_comment
+
+        def flaky_create(issue_number: int, body: str):
+            if issue_number == 2:
+                raise GitHubAPIError(403, "Issue is locked", method="POST", path="/issues/2/comments")
+            return orig_create(issue_number, body)
+
+        gh.create_comment = flaky_create
+        res = handle_claim_guide_backfill(gh, cfg)
+        self.assertEqual(res.details["posted"], [1, 3])
+        self.assertEqual(res.details["errors"], [{"issue": 2, "status": 403}])
+        self.assertFalse(res.details["rate_limited"])
+
+    def test_backfill_stops_safely_on_rate_limit(self) -> None:
+        cfg = _make_cfg()
+        gh = FakeGitHubClient()
+        gh.seed_issue(1, labels=["SWoC27"])
+        gh.seed_issue(2, labels=["SWoC27"])
+        gh.seed_issue(3, labels=["SWoC27"])
+
+        orig_create = gh.create_comment
+
+        def limited_create(issue_number: int, body: str):
+            if issue_number == 2:
+                raise RateLimitError(429, "secondary rate limit", method="POST", path="/issues/2/comments")
+            return orig_create(issue_number, body)
+
+        gh.create_comment = limited_create
+        res = handle_claim_guide_backfill(gh, cfg)
+        self.assertEqual(res.details["posted"], [1])
+        self.assertTrue(res.details["rate_limited"])
+        self.assertEqual(res.details["errors"], [{"issue": 2, "status": 429}])
+        self.assertEqual(gh.comments[3], [])
+
+    def test_cli_backfill_dry_run_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "cfg.json"
+            cfg_path.write_text(json.dumps({
+                "repo_name": "Raizeo/RelayGrid",
+                "default_branch": "main",
+                "contributing_url": "https://example.com/CONTRIBUTING.md",
+                "code_of_conduct_url": "https://example.com/CODE_OF_CONDUCT.md",
+            }))
+            fake_resp = mock.MagicMock()
+            fake_resp.__enter__.return_value = fake_resp
+            fake_resp.read.return_value = json.dumps([
+                {"number": 42, "state": "open", "labels": [{"name": "SWoC27"}], "assignees": []}
+            ]).encode("utf-8")
+            fake_resp.headers = {}
+            empty_comments = mock.MagicMock()
+            empty_comments.__enter__.return_value = empty_comments
+            empty_comments.read.return_value = b"[]"
+            empty_comments.headers = {}
+            with mock.patch("urllib.request.urlopen", side_effect=[fake_resp, empty_comments]):
+                code = cli_main(["--config", str(cfg_path), "--mode", "backfill_claim_guides", "--dry-run"])
+        self.assertEqual(code, 0)
 
 
 class MaintainerCommandTests(unittest.TestCase):

@@ -13,6 +13,8 @@
 
 When an eligible, unassigned issue is opened or reopened, the bot posts a one-time comment explaining that contributors can self-assign by commenting `/claim`. It also points them to `/help`, `/status`, and `/unclaim`. The issue stays unassigned until a contributor explicitly claims it and the bot confirms the assignment. Already-assigned and excluded issues are not given this prompt.
 
+For older open issues created before this feature existed, maintainers can run the idempotent **`backfill_claim_guides`** operation manually from **Actions → Contributor Bot → Run workflow** (with `dry_run` preview enabled by default). It uses the exact same eligibility rules, message body, and `event=claim_guide` marker, skips pull requests/closed/assigned/ineligible/already-guided issues, is safe to run repeatedly, and never assigns contributors. See [`BOT_SETUP.md`](BOT_SETUP.md#one-time-backfill-for-existing-open-issues) for step-by-step instructions.
+
 ## Maintainer Commands
 
 Authorized maintainers only (verified via repository permissions / `author_association` / `maintainers` config—never by comment text):

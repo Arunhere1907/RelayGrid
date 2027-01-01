@@ -80,6 +80,25 @@ diff -ru /path/to/RelayGrid/tools/contributor_bot /path/to/AccordRail/tools/cont
 
 If you prefer a single source of truth later, wrap the CLI step in a `workflow_call` workflow in `Raizeo/RelayGrid` and call it from `Raizeo/AccordRail` while keeping each repo's `.github/contributor-bot.json` local.
 
+## One-Time Backfill for Existing Open Issues
+
+Issues opened before the automatic claim-guide handler was added can receive the exact same claim-guide comment via the manual `workflow_dispatch` operation in **Actions → Contributor Bot → Run workflow**:
+
+1. Open the **Actions** tab and select **Contributor Bot**.
+2. Click **Run workflow** on the default branch.
+3. Keep `action` set to **`backfill_claim_guides`**.
+4. Leave **`dry_run` checked (`true`)** first to preview which open issues would receive the comment, then re-run with **`dry_run` unchecked (`false`)** to post the comments.
+
+**Included vs excluded:**
+- **Included:** Open, unassigned issues that pass the repository's existing eligibility rules and do not already carry the `<!-- contributor-bot:v1 event=claim_guide -->` marker.
+- **Excluded:** Pull requests, closed issues, already-assigned issues, ineligible issues (e.g., `duplicate`, `invalid`, `wontfix`, `question`), and issues that already received the claim guide.
+
+**Safety guarantees:**
+- **Idempotent:** Re-running the backfill never posts duplicate claim-guide comments.
+- **Never assigns contributors:** Only posts the informational claim-guide comment.
+- **Serialized:** Uses its own `concurrency:` group (`backfill-claim-guides`) with `cancel-in-progress: false`.
+- **Rate-limit & error safe:** Per-issue non-rate-limit errors are logged and skipped so other issues proceed; rate-limit exhaustion stops cleanly and returns a non-zero status so re-running resumes safely.
+
 ## Troubleshooting
 
 - **Bot ignores a comment:** Check that it is on an **issue** (not a PR), not posted by a bot, not inside a Markdown code block or blockquote, and contains a valid command or non-negated claim phrase.
