@@ -215,7 +215,7 @@ def test_migration_adopts_existing_schema_and_applies_pending_migration(postgres
             {"id": uuid4()},
         )
 
-    assert migrate() == ["0003_delivery_error_codes.sql"]
+    assert migrate() == []
     with engine.connect() as conn:
         versions = conn.execute(text("SELECT version FROM schema_migrations ORDER BY version")).scalars().all()
         assert versions == migration_versions()

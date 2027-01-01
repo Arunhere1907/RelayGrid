@@ -166,6 +166,15 @@ def normalized_dump(path: str) -> str:
 
 
 if normalized_dump(sys.argv[1]) != normalized_dump(sys.argv[2]):
+    import difflib
+    diff = difflib.unified_diff(
+        normalized_dump(sys.argv[1]).splitlines(),
+        normalized_dump(sys.argv[2]).splitlines(),
+        fromfile="source-schema.sql",
+        tofile="restored-schema.sql",
+        lineterm="",
+    )
+    print("\n".join(diff), file=sys.stderr)
     raise SystemExit("ERROR: source and restored PostgreSQL schemas differ.")
 PY
 
