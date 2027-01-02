@@ -266,7 +266,6 @@ def test_exhaustion_on_reclaim_uses_exhausted_metric_not_delivery_failed(databas
             status="processing",
             attempts=1,
             processing_started_at=datetime.now(timezone.utc) - timedelta(seconds=10),
-            next_attempt_at=datetime.now(timezone.utc) + timedelta(minutes=1),
         )
         db.add(stale)
         db.flush()
@@ -316,36 +315,18 @@ def test_worker_delivery_task_exception_increments_delivery_errors(monkeypatch):
     worker.stopping.clear()
 
     class FakeClient:
-        def __init__(self, **kwargs):
-            pass
-
         def __enter__(self):
             return self
 
         def __exit__(self, *args):
             return False
 
-    class FailedFuture:
-        def result(self):
-            worker.stopping.set()
-            raise RuntimeError("delivery task failed")
+    def fail_delivery(*_args):
+        worker.stopping.set()
+        raise RuntimeError("delivery task failed")
 
-    class FakePool:
-        def __init__(self, **kwargs):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def submit(self, *args):
-            return FailedFuture()
-
-    monkeypatch.setattr(worker.httpx, "Client", FakeClient)
-    monkeypatch.setattr(worker, "ThreadPoolExecutor", FakePool)
-    monkeypatch.setattr(worker, "as_completed", lambda futures: futures)
+    monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
+    monkeypatch.setattr(worker, "deliver_event", fail_delivery)
     try:
         worker.run_worker()
     finally:

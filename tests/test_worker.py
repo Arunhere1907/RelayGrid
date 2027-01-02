@@ -1,10 +1,17 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
 import logging
+from pathlib import Path
 from random import Random
+from threading import Event as SignalEvent, Thread
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from app.db.models import DeliveryAttempt, Event
 from app.worker import main as worker
@@ -17,6 +24,148 @@ def make_event(factory, **values):
         db.commit()
         db.refresh(event)
         return event.id
+
+
+def test_worker_shutdown_drains_inflight_delivery_and_closes_metrics(monkeypatch):
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    started = SignalEvent()
+    release = SignalEvent()
+    completed = SignalEvent()
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeMetricsServer:
+        def __init__(self):
+            self.shutdown_called = False
+            self.close_called = False
+
+        def shutdown(self):
+            self.shutdown_called = True
+
+        def server_close(self):
+            self.close_called = True
+
+    server = FakeMetricsServer()
+
+    def deliver(*_args):
+        started.set()
+        assert release.wait(2)
+        completed.set()
+
+    monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: server)
+    monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
+    monkeypatch.setattr(worker.telemetry, "instrument_client", lambda _client: None)
+    monkeypatch.setattr(worker, "claim_events", lambda **_kwargs: [("event", "attempt")])
+    monkeypatch.setattr(worker, "deliver_event", deliver)
+    worker.stopping.clear()
+    worker_thread = Thread(target=worker.run_worker)
+    worker_thread.start()
+
+    try:
+        assert started.wait(1)
+        worker.stopping.set()
+        release.set()
+        worker_thread.join(1)
+        assert not worker_thread.is_alive()
+        assert completed.is_set()
+        assert server.shutdown_called
+        assert server.close_called
+    finally:
+        release.set()
+        worker.stopping.clear()
+
+
+def test_worker_shutdown_timeout_logs_counts_and_closes_metrics(monkeypatch, caplog):
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    monkeypatch.setattr(worker, "WORKER_SHUTDOWN_GRACE_SECONDS", 0.01)
+    started = SignalEvent()
+    release = SignalEvent()
+    completed = SignalEvent()
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeMetricsServer:
+        def __init__(self):
+            self.shutdown_called = False
+            self.close_called = False
+
+        def shutdown(self):
+            self.shutdown_called = True
+
+        def server_close(self):
+            self.close_called = True
+
+    server = FakeMetricsServer()
+
+    def deliver(*_args):
+        started.set()
+        release.wait(2)
+        completed.set()
+
+    monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: server)
+    monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
+    monkeypatch.setattr(worker.telemetry, "instrument_client", lambda _client: None)
+    monkeypatch.setattr(worker, "claim_events", lambda **_kwargs: [("event", "attempt")])
+    monkeypatch.setattr(worker, "deliver_event", deliver)
+    worker.stopping.clear()
+    worker_thread = Thread(target=worker.run_worker)
+    worker_thread.start()
+
+    try:
+        assert started.wait(1)
+        with caplog.at_level(logging.WARNING, logger="relaygrid.worker"):
+            worker.stopping.set()
+            worker_thread.join(1)
+        assert not worker_thread.is_alive()
+        assert server.shutdown_called
+        assert server.close_called
+        drain_record = next(
+            record for record in caplog.records if record.getMessage() == "worker_shutdown_drain_timeout"
+        )
+        assert drain_record.completed == 0
+        assert drain_record.pending == 1
+        assert not hasattr(drain_record, "delivery_url")
+        assert "secret" not in drain_record.getMessage()
+    finally:
+        release.set()
+        worker.stopping.clear()
+    assert completed.wait(1)
+
+
+def test_shutdown_drain_cancels_queued_delivery_futures(monkeypatch):
+    monkeypatch.setattr(worker, "WORKER_SHUTDOWN_GRACE_SECONDS", 0.01)
+    running_started = SignalEvent()
+    release_running = SignalEvent()
+    queued_started = SignalEvent()
+    worker.stopping.clear()
+
+    def running_task():
+        running_started.set()
+        release_running.wait(2)
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    running = pool.submit(running_task)
+    assert running_started.wait(1)
+    queued = pool.submit(queued_started.set)
+    worker.stopping.set()
+    try:
+        assert worker._drain_futures(pool, [running, queued]) is False
+        assert queued.cancelled()
+        assert not queued_started.is_set()
+    finally:
+        release_running.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        worker.stopping.clear()
 
 
 def test_claim_and_successful_delivery_are_recorded(database, monkeypatch):
@@ -36,7 +185,9 @@ def test_claim_and_successful_delivery_are_recorded(database, monkeypatch):
         assert event.status == "delivered"
         assert event.attempts == 1
         assert event.delivered_at is not None
+        assert event.error_code is None
         assert attempt.status == "delivered"
+        assert attempt.error_code is None
         assert attempt.response_status == 204
         assert attempt.duration_ms is not None
 
@@ -57,6 +208,8 @@ def test_transient_failure_schedules_jittered_retry(database, monkeypatch):
         assert event.next_attempt_at is not None
         assert attempt.status == "retry_scheduled"
         assert attempt.response_status == 503
+        assert attempt.error_code == "http_5xx_server"
+        assert event.error_code == "http_5xx_server"
         assert attempt.next_retry_at == event.next_attempt_at
     assert worker.retry_delay(1, Random(4)) >= worker.BACKOFF_BASE * 0.5
 
@@ -69,10 +222,13 @@ def test_permanent_failure_dead_letters_event(database, monkeypatch):
     with httpx.Client(transport=transport) as client:
         worker.deliver_event(*claimed[0], client=client)
     with database() as db:
-        assert db.get(Event, event_id).status == "failed"
+        event = db.get(Event, event_id)
+        assert event.status == "failed"
         attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
         assert attempt.status == "failed"
         assert attempt.response_status == 400
+        assert attempt.error_code == "http_4xx_client"
+        assert event.error_code == "http_4xx_client"
 
 
 def test_retryable_failure_at_attempt_limit_dead_letters_event(database, monkeypatch):
@@ -84,10 +240,98 @@ def test_retryable_failure_at_attempt_limit_dead_letters_event(database, monkeyp
     with httpx.Client(transport=transport) as client:
         worker.deliver_event(*claimed[0], client=client)
     with database() as db:
-        assert db.get(Event, event_id).status == "failed"
+        event = db.get(Event, event_id)
+        assert event.status == "failed"
         attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
         assert attempt.status == "failed"
         assert attempt.response_status == 503
+        assert attempt.error_code == "http_5xx_server"
+        assert event.error_code == "max_attempts_exhausted"
+
+
+def test_terminal_event_retention_uses_status_specific_age_and_preserves_live_work(database, monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    cutoff = now - timedelta(days=30)
+    old = now - timedelta(days=45)
+    recent = now - timedelta(days=2)
+
+    make_event(database, status="delivered", delivered_at=old)
+    make_event(database, status="delivered", delivered_at=cutoff)
+    failed_by_attempt = make_event(database, status="failed", created_at=now)
+    make_event(database, status="failed", created_at=old)
+    failed_recent_attempt = make_event(database, status="failed", created_at=old)
+    pending = make_event(database, status="pending", created_at=old)
+    retry_scheduled = make_event(database, status="retry_scheduled", created_at=old, next_attempt_at=old)
+    processing = make_event(database, status="processing", created_at=old, processing_started_at=now)
+
+    with database() as db:
+        for event_id, completed_at in (
+            (failed_by_attempt, old),
+            (failed_recent_attempt, recent),
+        ):
+            db.add(
+                DeliveryAttempt(
+                    event_id=event_id,
+                    attempt_number=1,
+                    status="failed",
+                    started_at=completed_at - timedelta(seconds=1),
+                    completed_at=completed_at,
+                )
+            )
+        db.commit()
+
+    assert worker.cleanup_terminal_events(now=now, batch_size=20) == 4
+    with database() as db:
+        remaining = set(db.scalars(select(Event.id)))
+        assert remaining == {failed_recent_attempt, pending, retry_scheduled, processing}
+        assert set(db.scalars(select(DeliveryAttempt.event_id))) == {failed_recent_attempt}
+    claimed = worker.claim_events(now=now)
+    assert {event_id for event_id, _attempt_id in claimed} == {pending, retry_scheduled}
+
+
+def test_terminal_event_retention_is_bounded_and_releases_deleted_idempotency_key(database, monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 30)
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    old = now - timedelta(days=31)
+    retained_id = make_event(
+        database,
+        status="delivered",
+        delivered_at=old - timedelta(days=2),
+        idempotency_key="retention-key",
+    )
+    make_event(database, status="failed", created_at=old)
+    make_event(database, status="delivered", delivered_at=old)
+    with database() as db:
+        db.add(
+            DeliveryAttempt(
+                event_id=retained_id,
+                attempt_number=1,
+                status="delivered",
+                started_at=old - timedelta(seconds=1),
+                completed_at=old,
+            )
+        )
+        db.commit()
+
+    assert worker.cleanup_terminal_events(now=now, batch_size=2) == 2
+    with database() as db:
+        assert db.scalar(select(func.count()).select_from(Event)) == 1
+        assert db.scalar(select(func.count()).select_from(DeliveryAttempt)) == 0
+        assert db.get(Event, retained_id) is None
+        replacement = Event(
+            event_type="test.event",
+            payload={"value": 2},
+            idempotency_key="retention-key",
+        )
+        db.add(replacement)
+        db.commit()
+        assert db.get(Event, replacement.id) is not None
+
+
+def test_terminal_event_retention_can_be_disabled(monkeypatch):
+    monkeypatch.setattr(worker, "EVENT_RETENTION_DAYS", 0)
+    assert worker.cleanup_terminal_events() == 0
 
 
 def test_expired_worker_lease_is_reclaimed_with_attempt_history(database, monkeypatch):
@@ -109,6 +353,8 @@ def test_expired_worker_lease_is_reclaimed_with_attempt_history(database, monkey
         attempts = db.scalars(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id).order_by(DeliveryAttempt.attempt_number)).all()
         event = db.get(Event, event_id)
         assert [attempt.status for attempt in attempts] == ["interrupted", "processing"]
+        assert [attempt.error_code for attempt in attempts] == ["lease_expired", None]
+        assert event.error_code == "lease_expired"
         assert event.attempts == 2
         assert event.status == "processing"
 
@@ -120,7 +366,6 @@ def test_exhausted_event_after_worker_crash_becomes_failed(database, monkeypatch
         database,
         status="processing",
         attempts=1,
-        next_attempt_at=datetime.now(timezone.utc) + timedelta(minutes=5),
         processing_started_at=datetime.now(timezone.utc) - timedelta(seconds=10),
     )
     claimed = worker.claim_events()
@@ -128,6 +373,7 @@ def test_exhausted_event_after_worker_crash_becomes_failed(database, monkeypatch
     with database() as db:
         event = db.get(Event, event_id)
         assert event.status == "failed"
+        assert event.error_code == "max_attempts_exhausted"
         assert event.processing_started_at is None
         assert event.next_attempt_at is None
 
@@ -155,6 +401,7 @@ def test_reclaim_interrupts_all_stale_processing_attempts(database, monkeypatch)
             .order_by(DeliveryAttempt.attempt_number)
         ).all()
         assert [attempt.status for attempt in attempts] == ["interrupted", "interrupted", "processing"]
+        assert [attempt.error_code for attempt in attempts] == ["lease_expired", "lease_expired", None]
 
 
 def test_retry_scheduled_event_is_claimed_when_due(database, monkeypatch):
@@ -182,6 +429,8 @@ def test_connection_error_is_recorded_as_retryable(database, monkeypatch):
         attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
         assert event.status == "retry_scheduled"
         assert "ConnectError" in attempt.error
+        assert attempt.error_code == "connect_error"
+        assert event.error_code == "connect_error"
 
 
 class TrackingStream(httpx.SyncByteStream):
@@ -445,3 +694,131 @@ def test_retry_after_shorter_than_backoff_keeps_backoff_and_ignores_terminal(dat
         bad_event = db.get(Event, bad_event_id)
         assert bad_event.status == "failed"
         assert bad_event.next_attempt_at is None
+
+
+def test_claim_events_clears_next_attempt_at_when_reclaiming_retry_scheduled(database):
+    now = datetime.now(timezone.utc)
+    event_id = make_event(
+        database,
+        status="retry_scheduled",
+        attempts=1,
+        next_attempt_at=now - timedelta(seconds=5),
+    )
+
+    claimed = worker.claim_events(now=now)
+    assert len(claimed) == 1
+    assert claimed[0][0] == event_id
+
+    with database() as db:
+        event = db.get(Event, event_id)
+        assert event.status == "processing"
+        assert event.processing_started_at is not None
+        assert event.next_attempt_at is None
+
+
+def test_timestamp_invariants_reject_invalid_event_and_attempt_states(database):
+    now = datetime.now(timezone.utc)
+    invalid_events = [
+        {"status": "pending", "processing_started_at": now},
+        {"status": "pending", "next_attempt_at": now},
+        {"status": "pending", "delivered_at": now},
+        {"status": "processing"},
+        {"status": "processing", "processing_started_at": now, "next_attempt_at": now},
+        {"status": "processing", "processing_started_at": now, "delivered_at": now},
+        {"status": "retry_scheduled"},
+        {"status": "retry_scheduled", "next_attempt_at": now, "processing_started_at": now},
+        {"status": "retry_scheduled", "next_attempt_at": now, "delivered_at": now},
+        {"status": "delivered"},
+        {"status": "delivered", "delivered_at": now, "processing_started_at": now},
+        {"status": "delivered", "delivered_at": now, "next_attempt_at": now},
+        {"status": "failed", "processing_started_at": now},
+        {"status": "failed", "next_attempt_at": now},
+        {"status": "failed", "delivered_at": now},
+        {"status": "unknown"},
+    ]
+    for kwargs in invalid_events:
+        with pytest.raises(IntegrityError):
+            with database() as db:
+                db.add(Event(event_type="test.invalid", payload={}, **kwargs))
+                db.commit()
+
+    valid_event_id = make_event(database)
+    invalid_attempts = [
+        {"status": "processing", "started_at": now, "completed_at": now},
+        {"status": "processing", "started_at": now, "next_retry_at": now},
+        {"status": "retry_scheduled", "started_at": now, "next_retry_at": now},
+        {"status": "retry_scheduled", "started_at": now, "completed_at": now},
+        {
+            "status": "retry_scheduled",
+            "started_at": now,
+            "completed_at": now - timedelta(seconds=1),
+            "next_retry_at": now + timedelta(seconds=5),
+        },
+        {
+            "status": "retry_scheduled",
+            "started_at": now,
+            "completed_at": now + timedelta(seconds=5),
+            "next_retry_at": now + timedelta(seconds=1),
+        },
+        {"status": "delivered", "started_at": now},
+        {"status": "delivered", "started_at": now, "completed_at": now - timedelta(seconds=1)},
+        {"status": "delivered", "started_at": now, "completed_at": now, "next_retry_at": now},
+        {"status": "failed", "started_at": now},
+        {"status": "interrupted", "started_at": now},
+        {"status": "unknown", "started_at": now, "completed_at": now},
+    ]
+    for idx, kwargs in enumerate(invalid_attempts, start=1):
+        with pytest.raises(IntegrityError):
+            with database() as db:
+                db.add(DeliveryAttempt(event_id=valid_event_id, attempt_number=idx, **kwargs))
+                db.commit()
+
+
+def test_signature_matches_known_vector_and_rejects_changed_body():
+    body = b'{"id":"00000000-0000-0000-0000-000000000001","event_type":"user.created","payload":{"name":"Asha"}}'
+    secret = "example-secret-not-for-production"
+    expected = "sha256=2dbd00e7210f1d4ca52f1f797b69fa4ae5cf620e5d27b7f0f2179dfd2b2deab3"
+
+    assert worker.sign_body(body, secret) == expected
+    assert not hmac.compare_digest(worker.sign_body(body + b" ", secret), expected)
+
+
+def test_readme_verification_example_runs():
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    section = readme.split("### Verify a signature", 1)[1]
+    exec(section.split("```python\n", 1)[1].split("```", 1)[0], {})
+
+
+@pytest.mark.parametrize("secret", ["test-signing-secret", None])
+def test_delivery_signs_exact_bytes_only_when_configured(database, monkeypatch, caplog, secret):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "DELIVERY_SIGNING_SECRET", secret)
+    with database() as db:
+        event = Event(event_type="test.event", payload={"name": "Zo\u00eb", "values": [1, 2]})
+        db.add(event)
+        db.commit()
+        event_id = event.id
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(204)
+
+    with caplog.at_level(logging.DEBUG), httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        worker.deliver_event(*worker.claim_events()[0], client=client)
+
+    request = requests[0]
+    assert request.headers["Content-Type"] == "application/json"
+    assert json.loads(request.content) == {
+        "id": str(event_id),
+        "event_type": "test.event",
+        "payload": {"name": "Zo\u00eb", "values": [1, 2]},
+    }
+    if secret is None:
+        assert worker.SIGNATURE_HEADER not in request.headers
+        return
+
+    signature = request.headers[worker.SIGNATURE_HEADER]
+    assert signature == "sha256=" + hmac.new(secret.encode(), request.content, hashlib.sha256).hexdigest()
+    assert secret not in caplog.text
+    assert signature.removeprefix("sha256=") not in caplog.text

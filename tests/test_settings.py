@@ -27,6 +27,7 @@ def test_defaults_with_database_url():
     assert settings.worker.allow_insecure_http_destinations is False
     assert settings.worker.delivery_allowed_hosts == ()
     assert settings.worker.delivery_timeout_seconds == 10.0
+    assert settings.worker.shutdown_grace_seconds == 20.0
     assert settings.worker.delivery_max_response_bytes == 65_536
     assert settings.worker.processing_lease_seconds == 60.0
     assert settings.worker.max_delivery_attempts == 5
@@ -42,6 +43,9 @@ def test_defaults_with_database_url():
     assert settings.worker.health_port == 9001
     assert settings.worker.health_max_stall_seconds == 35.0
     assert settings.worker.queue_metrics_refresh_seconds == 15.0
+    assert settings.worker.event_retention_days == 30
+    assert settings.worker.event_retention_batch_size == 100
+    assert settings.worker.event_retention_interval_seconds == 60.0
 
     assert settings.log_level == "INFO"
     assert settings.metrics_enabled is True
@@ -67,6 +71,7 @@ def test_env_example_preserves_valid_defaults():
     assert settings.worker.max_delivery_attempts == 5
     assert settings.worker.poll_interval_seconds == 2.0
     assert settings.worker.delivery_timeout_seconds == 10.0
+    assert settings.worker.shutdown_grace_seconds == 20.0
     assert settings.worker.delivery_max_response_bytes == 65_536
     assert settings.worker.processing_lease_seconds == 60.0
     assert settings.worker.retry_backoff_base_seconds == 2.0
@@ -78,6 +83,9 @@ def test_env_example_preserves_valid_defaults():
     assert settings.worker.health_port == 9001
     assert settings.worker.health_max_stall_seconds == 35.0
     assert settings.worker.queue_metrics_refresh_seconds == 15.0
+    assert settings.worker.event_retention_days == 30
+    assert settings.worker.event_retention_batch_size == 100
+    assert settings.worker.event_retention_interval_seconds == 60.0
     assert settings.metrics_enabled is True
 
 
@@ -99,6 +107,7 @@ def test_valid_overrides_and_component_database_config():
             "ALLOW_INSECURE_HTTP_DESTINATIONS": "true",
             "DELIVERY_ALLOWED_HOSTS": "api:8000, 127.0.0.1:8001 ",
             "DELIVERY_TIMEOUT_SECONDS": "5.5",
+            "WORKER_SHUTDOWN_GRACE_SECONDS": "12",
             "DELIVERY_MAX_RESPONSE_BYTES": "0",
             "PROCESSING_LEASE_SECONDS": "6.5",
             "MAX_DELIVERY_ATTEMPTS": "8",
@@ -114,6 +123,9 @@ def test_valid_overrides_and_component_database_config():
             "WORKER_HEALTH_PORT": "9100",
             "WORKER_HEALTH_MAX_STALL_SECONDS": "16",
             "QUEUE_METRICS_REFRESH_SECONDS": "30",
+            "EVENT_RETENTION_DAYS": "14",
+            "EVENT_RETENTION_BATCH_SIZE": "250",
+            "EVENT_RETENTION_INTERVAL_SECONDS": "120",
             "LOG_LEVEL": "debug",
             "METRICS_ENABLED": "off",
         }
@@ -130,6 +142,7 @@ def test_valid_overrides_and_component_database_config():
     assert settings.worker.allow_insecure_http_destinations is True
     assert settings.worker.delivery_allowed_hosts == ("api:8000", "127.0.0.1:8001")
     assert settings.worker.delivery_timeout_seconds == 5.5
+    assert settings.worker.shutdown_grace_seconds == 12.0
     assert settings.worker.delivery_max_response_bytes == 0
     assert settings.worker.processing_lease_seconds == 6.5
     assert settings.worker.max_delivery_attempts == 8
@@ -145,6 +158,9 @@ def test_valid_overrides_and_component_database_config():
     assert settings.worker.health_port == 9100
     assert settings.worker.health_max_stall_seconds == 16.0
     assert settings.worker.queue_metrics_refresh_seconds == 30.0
+    assert settings.worker.event_retention_days == 14
+    assert settings.worker.event_retention_batch_size == 250
+    assert settings.worker.event_retention_interval_seconds == 120.0
     assert settings.log_level == "DEBUG"
     assert settings.metrics_enabled is False
 
@@ -192,6 +208,9 @@ def test_missing_database_configuration_fails_with_setting_names_and_no_secrets(
         ("WORKER_HEALTH_PORT", "http"),
         ("WORKER_HEALTH_MAX_STALL_SECONDS", "later"),
         ("QUEUE_METRICS_REFRESH_SECONDS", "often"),
+        ("EVENT_RETENTION_DAYS", "forever"),
+        ("EVENT_RETENTION_BATCH_SIZE", "many"),
+        ("EVENT_RETENTION_INTERVAL_SECONDS", "soon"),
     ],
 )
 def test_invalid_numeric_types_fail_with_setting_name(key, value):
@@ -214,6 +233,7 @@ def test_invalid_numeric_types_fail_with_setting_name(key, value):
         ({"MAX_DELIVERY_ATTEMPTS": "0"}, "MAX_DELIVERY_ATTEMPTS"),
         ({"WORKER_POLL_INTERVAL": "0.05"}, "WORKER_POLL_INTERVAL"),
         ({"DELIVERY_TIMEOUT_SECONDS": "0"}, "DELIVERY_TIMEOUT_SECONDS"),
+        ({"DELIVERY_TIMEOUT_SECONDS": "10", "WORKER_SHUTDOWN_GRACE_SECONDS": "9"}, "WORKER_SHUTDOWN_GRACE_SECONDS"),
         ({"DELIVERY_MAX_RESPONSE_BYTES": "-1"}, "DELIVERY_MAX_RESPONSE_BYTES"),
         (
             {"DELIVERY_TIMEOUT_SECONDS": "10", "PROCESSING_LEASE_SECONDS": "10"},
@@ -239,6 +259,11 @@ def test_invalid_numeric_types_fail_with_setting_name(key, value):
             "WORKER_HEALTH_MAX_STALL_SECONDS",
         ),
         ({"QUEUE_METRICS_REFRESH_SECONDS": "0"}, "QUEUE_METRICS_REFRESH_SECONDS"),
+        ({"EVENT_RETENTION_DAYS": "-1"}, "EVENT_RETENTION_DAYS"),
+        ({"EVENT_RETENTION_DAYS": "36501"}, "EVENT_RETENTION_DAYS"),
+        ({"EVENT_RETENTION_BATCH_SIZE": "0"}, "EVENT_RETENTION_BATCH_SIZE"),
+        ({"EVENT_RETENTION_BATCH_SIZE": "10001"}, "EVENT_RETENTION_BATCH_SIZE"),
+        ({"EVENT_RETENTION_INTERVAL_SECONDS": "0.5"}, "EVENT_RETENTION_INTERVAL_SECONDS"),
     ],
 )
 def test_out_of_range_values_fail_instead_of_clamping(overrides, expected_setting):
@@ -296,3 +321,11 @@ def test_load_settings_with_explicit_env_is_isolated_from_os_environ(monkeypatch
 def test_normalize_database_url_for_paas_providers(raw_url, expected):
     settings = load_settings(env={"DATABASE_URL": raw_url})
     assert settings.database.url == expected
+
+def test_signing_secret_is_optional_and_hidden_from_repr():
+    base = {"DATABASE_URL": "sqlite://"}
+    assert load_settings(base).worker.delivery_signing_secret is None
+    assert load_settings({**base, "DELIVERY_SIGNING_SECRET": "  "}).worker.delivery_signing_secret is None
+    settings = load_settings({**base, "DELIVERY_SIGNING_SECRET": "hidden-value"})
+    assert settings.worker.delivery_signing_secret == "hidden-value"
+    assert "hidden-value" not in repr(settings)
