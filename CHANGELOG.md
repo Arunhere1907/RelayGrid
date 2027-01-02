@@ -17,4 +17,9 @@ The project is currently under active development.
 - Docker Compose PostgreSQL environment.
 - PostgreSQL tests for the migration, concurrent claims, and idempotency keys.
 - OpenTelemetry traces from the request to every delivery attempt, off by default.
+- Optional `Idempotency-Key` on `POST /v1/events/{event_id}/replay`.
+- `event_duplicate` and `event_idempotency_conflict` logs, and ingestion outcome metrics that exist from startup.
 - Optional HMAC-SHA256 signing of outbound deliveries (`DELIVERY_SIGNING_SECRET`).
+
+### Fixed
+- Retries with `-0.0` or numbers from `1e16` up no longer return `409 Conflict` on PostgreSQL.

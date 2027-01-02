@@ -25,7 +25,8 @@ from app import telemetry
 from app.delivery.errors import DeliveryErrorCode
 from app.db.database import get_db
 from app.db.models import AuditLog, DeliveryAttempt, Event
-from app.integrity import canonical_payload, payload_sha256, verify_payload
+from app.integrity import payload_sha256, verify_payload
+from app.json_equality import json_equal
 from app.metrics import (
     EVENTS_INGESTED_TOTAL,
     EVENTS_REPLAYED_TOTAL,
@@ -73,6 +74,8 @@ handler.setFormatter(JsonFormatter())
 logging.basicConfig(level=_settings.log_level, handlers=[handler])
 logger = logging.getLogger("relaygrid.api")
 MAX_EVENT_PAYLOAD_BYTES = _settings.api.max_event_payload_bytes
+
+IDEMPOTENCY_KEY_PATTERN = r"[A-Za-z0-9._:-]{1,255}"
 
 TRUTHY_VALUES = {"1", "true", "yes", "on"}
 
@@ -365,16 +368,21 @@ async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
 
 
 def request_id_for(request: Request) -> str:
+def request_id_for(request: Request) -> str:
     return resolve_request_id(request)
 
 
 def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
     return (
         existing.event_type == event_data.event_type
-        and canonical_payload(existing.payload) == canonical_payload(event_data.payload)
+def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
+    return (
+        existing.event_type == event_data.event_type
+        and json_equal(existing.payload, event_data.payload)
         and existing.schema_id == event_data.schema_id
         # A retry that names no version keeps the one the event was accepted with.
         and event_data.schema_version in (None, existing.schema_version)
+    )
     )
 
 
@@ -448,8 +456,9 @@ def readiness_check(db: Session = Depends(get_db)):
                 text(
                     "SELECT id, event_type, payload, status, attempts, next_attempt_at, "
                     "last_error, created_at, delivered_at, idempotency_key, request_id, "
-                    "processing_started_at, traceparent, payload_sha256, "
-                    "schema_id, schema_version FROM events LIMIT 1"
+                    "processing_started_at, traceparent, replay_idempotency_key, "
+                    "replay_source_id, payload_sha256, schema_id, schema_version "
+                    "FROM events LIMIT 1"
                 )
             )
             db.execute(
@@ -495,30 +504,35 @@ def create_event(
         if metrics_enabled():
             EVENTS_INGESTED_TOTAL.labels(outcome=outcome).inc()
 
+    def reuse(existing: Event) -> EventResponse:
+        fields = {"event_id": str(existing.id), "request_id": request_id}
+        if not idempotent_event_matches(existing, event_data):
+            record_ingestion("conflict")
+            logger.warning("event_idempotency_conflict", extra={"fields": fields})
+            raise HTTPException(
+                status_code=409,
+                detail="Idempotency key already used with a different event payload",
+            )
+        response.status_code = 200
+        record_ingestion("duplicate")
+        logger.info("event_duplicate", extra={"fields": fields})
+        return schema(existing)
+
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id
-    if idempotency_key is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,255}", idempotency_key):
+    if idempotency_key is not None and not re.fullmatch(IDEMPOTENCY_KEY_PATTERN, idempotency_key):
         record_ingestion("rejected")
         raise HTTPException(status_code=422, detail="Invalid Idempotency-Key")
     if idempotency_key:
         existing = db.scalar(select(Event).where(Event.idempotency_key == idempotency_key))
         if existing:
-            if not idempotent_event_matches(existing, event_data):
-                record_ingestion("conflict")
-                raise HTTPException(
-                    status_code=409,
-                    detail="Idempotency key already used with a different event payload",
-                )
-            response.status_code = 200
-            record_ingestion("duplicate")
-            return event_response(existing)
+            return reuse(existing)
 
     schema_version = None
     if event_data.schema_id is not None:
         schema_version = validate_against_schema(
             db, event_data.schema_id, event_data.schema_version, event_data.payload
         )
-
     event = Event(
         schema_id=event_data.schema_id,
         schema_version=schema_version,
@@ -535,15 +549,7 @@ def create_event(
         if idempotency_key:
             existing = db.scalar(select(Event).where(Event.idempotency_key == idempotency_key))
             if existing:
-                if not idempotent_event_matches(existing, event_data):
-                    record_ingestion("conflict")
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Idempotency key already used with a different event payload",
-                    ) from None
-                response.status_code = 200
-                record_ingestion("duplicate")
-                return event_response(existing)
+                return reuse(existing)
         record_ingestion("error")
         logger.exception("event_persist_failed", extra={"fields": {"request_id": request_id}})
         raise HTTPException(status_code=500, detail="Failed to persist event") from None
@@ -868,14 +874,60 @@ def replay_event(
     response: Response,
     db: Session = Depends(get_db),
     _: None = Depends(require_api_key),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ):
-    original = db.get(Event, event_id)
-    if original is None:
+    def schema(value: Event) -> EventResponse:
+        return EventResponse(
+            id=value.id,
+            event_type=value.event_type,
+            payload=value.payload,
+            status=value.status,
+            attempts=value.attempts,
+            created_at=value.created_at,
+            delivered_at=value.delivered_at,
+            next_attempt_at=value.next_attempt_at,
+            last_error=value.last_error,
+            request_id=value.request_id,
+        )
+
+    def record_replay(outcome: str) -> None:
         if metrics_enabled():
-            EVENTS_REPLAYED_TOTAL.labels(outcome="not_found").inc()
-        raise HTTPException(status_code=404, detail="Event not found")
+            EVENTS_REPLAYED_TOTAL.labels(outcome=outcome).inc()
+
+    def find_replay() -> Event | None:
+        return db.scalar(select(Event).where(Event.replay_idempotency_key == idempotency_key))
+
+    def reuse(existing: Event) -> EventResponse:
+        fields = {"event_id": str(existing.id), "request_id": request_id}
+        if existing.replay_source_id != event_id:
+            record_replay("conflict")
+            logger.warning("event_idempotency_conflict", extra={"fields": fields})
+            raise HTTPException(
+                status_code=409,
+                detail="Idempotency key already used to replay a different event",
+            )
+        response.status_code = 200
+        record_replay("duplicate")
+        logger.info("event_duplicate", extra={"fields": fields})
+        return schema(existing)
+
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id
+    if idempotency_key is not None:
+        if not re.fullmatch(IDEMPOTENCY_KEY_PATTERN, idempotency_key):
+            record_replay("rejected")
+            raise HTTPException(status_code=422, detail="Invalid Idempotency-Key")
+
+        # Check before loading the source event, which retention may have deleted.
+        if existing := find_replay():
+            return reuse(existing)
+
+    original = db.get(Event, event_id)
+    if original is None:
+        record_replay("not_found")
+        raise HTTPException(status_code=404, detail="Event not found")
+
+    # Verify the original payload before creating a replay.
     if verify_payload(original.payload, original.payload_sha256) is False:
         logger.error(
             "payload_integrity_mismatch",
@@ -886,17 +938,21 @@ def replay_event(
             detail="payload_integrity_mismatch",
             headers={"X-Request-ID": request_id},
         )
+
     replay = Event(
         id=uuid4(),
         event_type=original.event_type,
         payload=original.payload,
         request_id=request_id,
-        # Keep the original's digest; give an older event's copy one of its own.
+        replay_idempotency_key=idempotency_key,
+        replay_source_id=event_id if idempotency_key else None,
+        # Preserve payload integrity metadata.
         payload_sha256=original.payload_sha256 or payload_sha256(original.payload),
-        # The payload was validated when it was accepted; keep that record.
+        # Preserve the original schema validation record.
         schema_id=original.schema_id,
         schema_version=original.schema_version,
     )
+
     audit_log = make_audit_log(
         action=AuditAction.EVENT_REPLAYED,
         resource_type="event",
@@ -907,16 +963,25 @@ def replay_event(
             "replayed_event_id": str(replay.id),
         },
     )
+
     try:
         save_event(db, replay, replay_of=original, audit_log=audit_log)
+    except IntegrityError:
+        db.rollback()
+        if idempotency_key and (existing := find_replay()):
+            return reuse(existing)
+
+        logger.exception(
+            "event_persist_failed",
+            extra={"fields": {"request_id": request_id}},
+        )
+        raise HTTPException(status_code=500, detail="Failed to persist event") from None
     except SQLAlchemyError:
         db.rollback()
         logger.exception("event_persist_failed", extra={"fields": {"request_id": request_id}})
         raise HTTPException(status_code=500, detail="Failed to persist event") from None
-    if metrics_enabled():
-        EVENTS_REPLAYED_TOTAL.labels(outcome="accepted").inc()
+    record_replay("accepted")
     return event_response(replay)
-
 
 @app.post("/webhooks/test")
 def test_webhook(payload: dict[str, Any]):
