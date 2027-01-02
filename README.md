@@ -82,6 +82,11 @@ Tenant isolation, persisted destination management, and delivery metrics are pla
 
 ## API
 
+The [OpenAPI snapshot](docs/api/openapi.json) lists the routes and schemas exposed
+by FastAPI. Run `python scripts/export_openapi.py --check` to compare it with the
+current app without starting the server or connecting to a database. See the
+[contract update instructions](CONTRIBUTING.md#openapi-contract) for API changes.
+
 ### Submit an event
 
 `POST /v1/events`
@@ -98,6 +103,18 @@ Example request:
   }
 }
 ```
+
+### Analytics summary
+
+`GET /v1/analytics/summary?range=24h` returns 24 hourly buckets. Use `7d` or
+`30d` for daily buckets. Each window includes the current UTC bucket and
+excludes the start of the next one. Events use creation time and attempts
+use start time.
+
+Latency ignores missing durations and treats negative durations as zero.
+The p95 is the sample at rank `ceil(0.95 × sample count)` in ascending order,
+without interpolation. The eight most frequent event types break ties by name.
+The five most recent failures break timestamp ties by descending event ID.
 
 ### Health check
 
@@ -138,6 +155,7 @@ First request returns `202 Accepted` with header `X-Request-ID: req-001`:
   "delivered_at": null,
   "next_attempt_at": null,
   "last_error": null,
+  "error_code": null,
   "request_id": "req-001"
 }
 ```
@@ -183,6 +201,7 @@ Returns `200 OK` with an array of `AttemptResponse` records ordered by `attempt_
     "completed_at": "2026-12-29T05:00:01.142000Z",
     "response_status": 200,
     "error": null,
+    "error_code": null,
     "duration_ms": 142,
     "next_retry_at": null
   }
@@ -191,7 +210,7 @@ Returns `200 OK` with an array of `AttemptResponse` records ordered by `attempt_
 
 #### Replay an event (`POST /v1/events/{event_id}/replay`)
 
-Replay creates a **new** event with a new `id` and `request_id` using the original `event_type` and `payload`. It does **not** reuse the original `Idempotency-Key`.
+Replay creates a **new** event with a new `id` and `request_id` using the original `event_type` and `payload`. It does **not** reuse the original `Idempotency-Key`. Send an `Idempotency-Key` of its own to make the replay safe to retry.
 
 ```bash
 curl -i -X POST http://127.0.0.1:8001/v1/events/550e8400-e29b-41d4-a716-446655440000/replay
@@ -263,6 +282,75 @@ All API error responses use a standardized envelope with `error.code`, `error.me
   }
   ```
 
+### Payload schemas
+
+A producer can ask for its payload to be checked against a registered schema.
+Events sent without `schema_id` are not validated.
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `POST` | `/v1/schemas` | Add the next version of a schema: `{"schema_id": "...", "document": {...}}` |
+| `GET` | `/v1/schemas?schema_id=...&limit=50&offset=0` | List versions with their status |
+| `POST` | `/v1/schemas/{schema_id}/versions/{version}/activate` | Make a version the active one |
+
+These endpoints use the same `X-API-Key` check as the other `/v1` endpoints, so
+the key that sends events can also manage schemas. A `schema_id` is 1-255
+characters from `A-Z a-z 0-9 . _ : -`.
+
+A new version is a `draft`. Activating it makes it `active` and the previous one
+`superseded`. Send `schema_id` with `POST /v1/events` to use the active version,
+or add `schema_version` to pin an active or superseded one. The event stores
+both, and event responses return them. Activation, replay and idempotent retries
+never change or revalidate what an accepted event recorded. A retry with an
+`Idempotency-Key` must name the same `schema_id`.
+
+A schema that cannot be used or a payload that fails it returns `422` with code
+`validation_error`, and nothing is stored. Each entry in `error.details` has one
+of these `type` values:
+
+| `type` | Meaning |
+|---|---|
+| `schema_id_required` | `schema_version` was sent without `schema_id` |
+| `schema_not_found` | No schema has this `schema_id` |
+| `schema_no_active_version` | No version was named and none is active |
+| `schema_version_not_found` | The named version does not exist |
+| `schema_version_inactive` | The named version was never activated |
+| `schema.<keyword>` | The payload breaks this rule, at the path in `loc` |
+
+Errors give the path and the rule, not the submitted value. At most 20 payload
+errors are returned. A path can contain property names from the payload.
+
+#### Supported documents
+
+Documents are a subset of JSON Schema draft 2020-12: `type`, `enum`,
+`properties`, `required`, `additionalProperties`, `items`, `minimum`,
+`maximum`, `minLength`, `maxLength`, `minItems`, `maxItems`, `title`,
+`description` and `$schema`. Other keywords, including `$ref`, `pattern` and
+`anyOf`, are refused. A document is limited to 64 KiB and 20 levels of nested
+objects and arrays.
+
+#### Compatibility and versions
+
+Versions are immutable. A new version must accept every payload that the latest
+version accepted, whether or not that one was activated. Otherwise
+`POST /v1/schemas` returns `409` and lists the breaking changes. Examples of
+breaking changes: a newly required property, a narrower `type` or `enum`, a
+tighter limit, or setting `additionalProperties` to `false`. To make such a
+change, register a new `schema_id`.
+
+An object without `additionalProperties: false` already accepts any value under
+any other name, so describing a new property there narrows it and is refused.
+Close the object in version 1 if you plan to add optional properties.
+
+The check compares keywords and can refuse a change that is in fact safe.
+Activating an older version again is allowed, although it can reject payloads
+that a newer version accepted.
+
+Migration `0007_event_schema_registry.sql` adds the registry tables and two
+nullable columns on `events`. Existing events keep both empty. Run
+`python -m app.db.migrate` before starting the new version. Adding the
+constraints locks `events` while PostgreSQL checks the existing rows.
+
 ### Event inspection and replay
 
 | Method | Endpoint | Purpose |
@@ -281,8 +369,9 @@ allowlisted and contains event identifiers only; event payloads, credentials,
 secrets, and destination URLs are not copied into the audit record. PostgreSQL
 blocks audit row updates and deletes.
 
-`POST /v1/events` accepts the optional `Idempotency-Key` header. Repeating a
-key returns the original event. Requests return `202 Accepted` when persisted
+`POST /v1/events` and `POST /v1/events/{event_id}/replay` accept the optional
+`Idempotency-Key` header. Repeating a key returns the event that it created
+first. The two endpoints keep their keys apart. Requests return `202 Accepted` when persisted
 and `200 OK` for a duplicate key. Responses include an `X-Request-ID` header.
 
 When `RELAYGRID_API_KEY` is set, `/v1` endpoints require the matching
@@ -297,6 +386,22 @@ system are not implemented. Configure browser origins with
 `RELAYGRID_CORS_ORIGINS` as a comma-separated list.
 Ingestion rejects event payloads larger than `MAX_EVENT_PAYLOAD_BYTES`
 (default 1 MiB).
+
+### Payload integrity
+
+Each accepted event stores `payload_sha256`, a SHA-256 of the payload written as canonical JSON (sorted keys, no extra spaces, UTF-8). Event responses include it with `integrity_verified`:
+
+| `integrity_verified` | Meaning |
+| --- | --- |
+| `true` | The stored payload matches its digest |
+| `false` | The stored payload was changed after it was accepted |
+| `null` | The event has no digest (stored before this was added) |
+
+Replaying an event whose payload no longer matches returns `500` with `{"detail": "payload_integrity_mismatch"}` and writes a `payload_integrity_mismatch` log with the event and request IDs, never the payload. No new event is created.
+
+The digest detects accidental changes, such as database corruption or a faulty migration. It is not a signature: someone who can edit the row can also edit the digest.
+
+Run `python -m app.db.migrate` when upgrading, to add the column.
 
 ### Response and error examples
 
@@ -347,8 +452,9 @@ response header and a body like:
 
 `Idempotency-Key` is optional. When you send one (1-255 letters, digits,
 `.`, `_`, `:` or `-`), repeating the request with the same key and an
-equivalent `event_type` and JSON `payload` (object key ordering is ignored)
-returns `200 OK` with the original event, including its original `id` and
+equivalent `event_type` and JSON `payload` (object key ordering is ignored,
+and numbers are compared by value: `100`, `100.0` and `1e2` are equal, and so
+are `0` and `-0.0`, while `true` and `1` are not) returns `200 OK` with the original event, including its original `id` and
 `request_id`. Reusing the same key with a different `event_type` or `payload`
 returns `409 Conflict` without modifying the stored event or echoing payload
 contents. A malformed key is rejected with `422` and:
@@ -410,7 +516,14 @@ curl http://127.0.0.1:8001/v1/events/3fa85f64-5717-4562-b3fc-2c963f66afa6/attemp
 
 `GET /v1/events/{event_id}` returns `200` with the same event shape as
 creation, reflecting the current `status`, `attempts`, `delivered_at`,
-`next_attempt_at` and `last_error`. An unknown id returns `404` with
+`next_attempt_at`, `last_error`, and nullable `error_code`. Error codes come
+from a fixed set of HTTP and transport categories, so they can be aggregated
+without including destination details. The bounded values are `http_3xx_redirect`,
+`http_408_timeout`, `http_425_too_early`, `http_429_rate_limited`,
+`http_4xx_client`, `http_5xx_server`, `connect_timeout`, `read_timeout`,
+`connect_error`, `dns_error`, `tls_error`, `network_error`, `lease_expired`,
+and `max_attempts_exhausted`. Write and connection-pool timeouts map to
+`network_error`. An unknown ID returns `404` with
 `error.code = "not_found"` and `error.message = "Event not found"`.
 
 `GET /v1/events/{event_id}/attempts` returns `200` with a JSON array of
@@ -427,6 +540,7 @@ attempt), for example after one failed delivery that will be retried:
     "completed_at": "2026-12-29T03:00:06Z",
     "response_status": 503,
     "error": "Destination returned HTTP 503",
+    "error_code": "http_5xx_server",
     "duration_ms": 812,
     "next_retry_at": "2026-12-29T03:01:06Z"
   }
@@ -449,6 +563,13 @@ and a fresh `request_id` (also returned in the `X-Request-ID` header). The
 new event does not reuse the original event's idempotency key, and the
 original event is left unchanged. An unknown id returns `404` with
 `error.code = "not_found"` and `error.message = "Event not found"`.
+
+Without an `Idempotency-Key`, every call creates another event. With one,
+repeating the replay returns `200 OK` with the replay event that the first call
+created, even if the original event has been deleted since. Using the same key
+to replay a different event returns `409 Conflict`, and a malformed key `422`.
+Replay keys are separate from the keys of `POST /v1/events`, so the same value
+can be used once for each.
 
 ## Local development
 
@@ -481,6 +602,7 @@ target. Destination registration and fan-out are not implemented yet.
 |---|---|---|---|
 | `POSTGRES_PASSWORD` | (set in `.env`) | non-empty | Compose PostgreSQL/API/worker |
 | `DATABASE_URL` | local PostgreSQL URL in `.env.example` | required unless `DATABASE_HOST` + `DATABASE_PASSWORD` are set | Local API/worker processes |
+| `DELIVERY_SIGNING_SECRET` | unset (unsigned) | optional string | Worker [delivery signing](#delivery-signatures) |
 | `DATABASE_HOST` / `DATABASE_PORT` | unset / `5432` | `1..65535` for port | Component DB connection |
 | `DATABASE_USER` / `DATABASE_NAME` | `relaygrid` / `relaygrid` | non-empty | Component DB connection |
 | `RELAYGRID_API_KEY` | unset (no auth) | optional string | API: single-key `X-API-Key` check on `/v1` |
@@ -490,6 +612,7 @@ target. Destination registration and fan-out are not implemented yet.
 | `ALLOW_INSECURE_HTTP_DESTINATIONS` | `false` | boolean (`true`/`false`) | Allow `http://` outbound delivery targets (local dev only) |
 | `DELIVERY_ALLOWED_HOSTS` | empty | comma-separated `host`, `host:port`, IP, or CIDR | Explicit allowlist bypassing private-IP SSRF blocks |
 | `DELIVERY_TIMEOUT_SECONDS` | `10` | finite number `>= 0.1` | Worker HTTP timeout |
+| `WORKER_SHUTDOWN_GRACE_SECONDS` | `20` | finite number `>= DELIVERY_TIMEOUT_SECONDS` | Maximum in-flight delivery drain after shutdown is requested |
 | `DELIVERY_MAX_RESPONSE_BYTES` | `65536` | integer `>= 0` | Worker response drain cap (bytes) |
 | `PROCESSING_LEASE_SECONDS` | `60` | finite number `>= DELIVERY_TIMEOUT_SECONDS + 1` | Worker claim lease |
 | `MAX_DELIVERY_ATTEMPTS` | `5` | integer `>= 1` | Worker retry cap |
@@ -499,6 +622,9 @@ target. Destination registration and fan-out are not implemented yet.
 | `EVENT_RETENTION_INTERVAL_SECONDS` | `60` | finite number `>= 1` | Worker cleanup interval |
 | `WORKER_CONCURRENCY` | `4` | integer `>= 1` | Worker thread pool size |
 | `WORKER_POLL_INTERVAL` | `2` | finite number `>= 0.1` | Worker idle poll interval (seconds) |
+| `WORKER_HEALTH_HOST` | `0.0.0.0` | non-empty bind address | Worker health probe listener |
+| `WORKER_HEALTH_PORT` | `9001` | integer `1..65535` | Worker `/health` and `/ready` listener; must differ from metrics port |
+| `WORKER_HEALTH_MAX_STALL_SECONDS` | `35` | finite number `>= DELIVERY_TIMEOUT_SECONDS + WORKER_POLL_INTERVAL` | Maximum age of worker poll heartbeat |
 | `RETRY_BACKOFF_BASE_SECONDS` | `2` | finite number `>= 0.1` | Worker retry backoff base |
 | `RETRY_BACKOFF_MAX_SECONDS` | `300` | finite number `>= RETRY_BACKOFF_BASE_SECONDS` | Worker retry backoff cap |
 | `DB_POOL_SIZE` | `5` | integer `>= 1` | SQLAlchemy pool size |
@@ -638,6 +764,68 @@ The worker supports bounded concurrent deliveries through
 `WORKER_CONCURRENCY` (default `4`). Each claimed row is locked and committed
 before any outbound network request begins.
 
+## Delivery Signatures
+
+When `DELIVERY_SIGNING_SECRET` is set, every delivery request, including
+retries and replays, carries:
+
+```text
+X-RelayGrid-Signature-V1: sha256=<64 lowercase hex characters>
+```
+
+When it is unset or blank, no signature header is sent and deliveries are
+otherwise unchanged. A receiver that expects signatures must reject requests
+without one.
+
+Generate a secret with `python -c "import secrets; print(secrets.token_hex(32))"`.
+Restart the worker after changing it.
+
+### Canonicalization
+
+V1 is HMAC-SHA256, keyed with the UTF-8 bytes of the secret string (do not
+hex-decode it), over the raw request body. The body is compact UTF-8 JSON, but
+receivers must not rely on that: verify the bytes exactly as received, **before**
+parsing. Re-serializing parsed JSON can change the bytes and fail verification.
+
+### Verify a signature
+
+```python
+import hashlib
+import hmac
+
+
+def verify(body: bytes, header: str, secrets: list[str]) -> bool:
+    return any(
+        hmac.compare_digest(
+            ("sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()).encode(),
+            header.encode(),
+        )
+        for secret in secrets
+    )
+
+
+body = b'{"id":"00000000-0000-0000-0000-000000000001","event_type":"user.created","payload":{"name":"Asha"}}'
+header = "sha256=2dbd00e7210f1d4ca52f1f797b69fa4ae5cf620e5d27b7f0f2179dfd2b2deab3"
+
+assert verify(body, header, ["example-secret-not-for-production"])
+assert not verify(body + b" ", header, ["example-secret-not-for-production"])
+```
+
+### Key rotation
+
+The worker signs with one secret at a time. To rotate without rejecting
+deliveries:
+
+1. Configure the receiver to accept both the old and the new secret.
+2. Change `DELIVERY_SIGNING_SECRET` and restart all workers.
+3. Once no worker uses the old secret, remove it from the receiver.
+
+If a secret is compromised, remove it from the receiver immediately and accept
+that requests will fail until both sides use the new one.
+
+A signature does not prevent replay: V1 has no signed timestamp or nonce. Use
+HTTPS, and make processing idempotent using the signed `id` field.
+
 ## Tracing
 
 RelayGrid can send OpenTelemetry traces. One trace shows the request that created
@@ -691,6 +879,7 @@ RelayGrid exposes Prometheus-compatible text metrics (`text/plain; version=0.0.4
 |---|---|---|---|
 | API (`app.receiver.main`) | `http://127.0.0.1:8001/metrics` | `http://api:8000/metrics` | `METRICS_ENABLED` (`true` by default; `false` returns `404`) |
 | Worker (`app.worker.main`) | `http://127.0.0.1:9000/metrics` | `http://worker:9000/metrics` | `METRICS_ENABLED`, `WORKER_METRICS_HOST` (`127.0.0.1` local, `0.0.0.0` in Compose), `WORKER_METRICS_PORT` (`9000` by default; `0` disables the server), `QUEUE_METRICS_REFRESH_SECONDS` (`15` by default) |
+| Worker probes | `http://127.0.0.1:9001/health` and `/ready` | `http://worker:9001/health` and `/ready` | `WORKER_HEALTH_HOST`, `WORKER_HEALTH_PORT`, `WORKER_HEALTH_MAX_STALL_SECONDS`; available independently of Prometheus |
 
 Both `/metrics` endpoints are unauthenticated, including when `RELAYGRID_API_KEY` protects the API routes. Expose them only on trusted or internal networks; the Compose host bindings default to loopback, while the worker endpoint is also reachable by containers on the Compose network. Restrict access with network policy, firewall rules, or a private scrape network when deploying outside this local setup.
 
@@ -713,7 +902,7 @@ All labels are strictly bounded. Event IDs, request IDs, destination URLs, paylo
 | Metric | Type | Unit | Labels | Description |
 |---|---|---|---|---|
 | `relaygrid_events_ingested_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `conflict`, `rejected`, `error`) | Event ingestion requests by outcome |
-| `relaygrid_events_replayed_total` | Counter | events | `outcome` (`accepted`, `not_found`) | Event replay requests by outcome |
+| `relaygrid_events_replayed_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `conflict`, `rejected`, `not_found`) | Event replay requests by outcome |
 | `relaygrid_http_requests_total` | Counter | requests | `method`, `route`, `status_code` | Total API HTTP requests using FastAPI route templates (`unmatched` for unknown paths) |
 | `relaygrid_http_request_duration_seconds` | Histogram | seconds | `method`, `route` | API HTTP request latency |
 | `relaygrid_worker_events_claimed_total` | Counter | events | `claim_type` (`fresh`, `reclaimed`) | Events claimed by the worker for delivery |

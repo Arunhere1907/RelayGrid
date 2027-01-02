@@ -1,12 +1,15 @@
+import hashlib
+import hmac
 import logging
 import json
 import random
 import signal
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from uuid import UUID
 
@@ -14,9 +17,11 @@ import httpx
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind, StatusCode
 from prometheus_client import start_http_server
-from sqlalchemy import case, delete, func, or_, select
+from sqlalchemy import case, delete, func, or_, select, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app import telemetry
+from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
 from app.delivery.network_policy import NetworkPolicy, SSRFBlockedError, SSRFProtectedTransport
 from app.db.database import SessionLocal
 from app.db.models import DeliveryAttempt, Event
@@ -40,6 +45,8 @@ _settings = get_settings()
 _worker_settings = _settings.worker
 
 DELIVERY_URL = _worker_settings.delivery_url
+DELIVERY_SIGNING_SECRET = _worker_settings.delivery_signing_secret
+SIGNATURE_HEADER = "X-RelayGrid-Signature-V1"
 ALLOW_INSECURE_HTTP_DESTINATIONS = _worker_settings.allow_insecure_http_destinations
 DELIVERY_ALLOWED_HOSTS = _worker_settings.delivery_allowed_hosts
 BATCH_SIZE = _worker_settings.batch_size
@@ -53,6 +60,10 @@ BACKOFF_BASE = _worker_settings.retry_backoff_base_seconds
 BACKOFF_MAX = _worker_settings.retry_backoff_max_seconds
 WORKER_METRICS_HOST = _worker_settings.metrics_host
 WORKER_METRICS_PORT = _worker_settings.metrics_port
+WORKER_HEALTH_HOST = _worker_settings.health_host
+WORKER_HEALTH_PORT = _worker_settings.health_port
+WORKER_HEALTH_MAX_STALL_SECONDS = _worker_settings.health_max_stall_seconds
+WORKER_SHUTDOWN_GRACE_SECONDS = _worker_settings.shutdown_grace_seconds
 QUEUE_METRICS_REFRESH_SECONDS = _worker_settings.queue_metrics_refresh_seconds
 RETRY_AFTER_MAX_SECONDS = _worker_settings.retry_after_max_seconds
 EVENT_RETENTION_DAYS = _worker_settings.event_retention_days
@@ -74,11 +85,16 @@ class JsonFormatter(logging.Formatter):
             "duration_ms",
             "error",
             "delivery_url",
+            "signing_enabled",
             "max_attempts",
             "concurrency",
             "signal",
             "metrics_host",
             "metrics_port",
+            "health_host",
+            "health_port",
+            "completed",
+            "pending",
         ):
             if hasattr(record, key):
                 data[key] = getattr(record, key)
@@ -94,6 +110,20 @@ logger = logging.getLogger("relaygrid.worker")
 stopping = threading.Event()
 _queue_metrics_refresh_lock = threading.Lock()
 _queue_metrics_last_refresh: float | None = None
+_worker_heartbeat_lock = threading.Lock()
+_worker_heartbeat_at = time.monotonic()
+
+
+def mark_worker_heartbeat() -> None:
+    global _worker_heartbeat_at
+    with _worker_heartbeat_lock:
+        _worker_heartbeat_at = time.monotonic()
+
+
+def _worker_is_fresh() -> bool:
+    with _worker_heartbeat_lock:
+        heartbeat_at = _worker_heartbeat_at
+    return time.monotonic() - heartbeat_at <= WORKER_HEALTH_MAX_STALL_SECONDS
 
 
 def aware_utc(value: datetime) -> datetime:
@@ -234,17 +264,20 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
                     .order_by(DeliveryAttempt.attempt_number.desc())
                 ).all()
                 for previous in stale_attempts:
+                    started_at = aware_utc(previous.started_at)
                     previous.status = "interrupted"
                     previous.error = "Worker lease expired before attempt completed"
-                    previous.completed_at = effective_now
+                    previous.error_code = DeliveryErrorCode.LEASE_EXPIRED
+                    previous.completed_at = max(effective_now, started_at)
                     previous.duration_ms = max(
-                        0, int((effective_now - aware_utc(previous.started_at)).total_seconds() * 1000)
+                        0, int((effective_now - started_at).total_seconds() * 1000)
                     )
                     interrupted_count += 1
 
             if event.attempts >= MAX_ATTEMPTS:
                 event.status = "failed"
                 event.last_error = event.last_error or "Maximum delivery attempts exhausted after worker interruption"
+                event.error_code = DeliveryErrorCode.MAX_ATTEMPTS_EXHAUSTED
                 event.processing_started_at = None
                 event.next_attempt_at = None
                 exhausted_count += 1
@@ -252,7 +285,10 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
 
             event.attempts += 1
             event.status = "processing"
+            if is_reclaimed:
+                event.error_code = DeliveryErrorCode.LEASE_EXPIRED
             event.processing_started_at = effective_now
+            event.next_attempt_at = None
             attempt = DeliveryAttempt(event_id=event.id, attempt_number=event.attempts, started_at=effective_now)
             db.add(attempt)
             db.flush()
@@ -375,6 +411,16 @@ def build_delivery_client(policy: NetworkPolicy | None = None) -> httpx.Client:
     return httpx.Client(timeout=DELIVERY_TIMEOUT, follow_redirects=False, transport=transport)
 
 
+def serialize_envelope(envelope: dict[str, Any]) -> bytes:
+    """Encode the request body. These exact bytes are both signed and sent."""
+    return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def sign_body(body: bytes, secret: str) -> str:
+    """Return the V1 signature header value for a request body."""
+    return "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+
 def send_and_record(
     envelope: dict[str, Any], event_id: UUID, attempt_id: UUID, client: httpx.Client | None
 ) -> str | None:
@@ -385,11 +431,18 @@ def send_and_record(
     response_status: int | None = None
     retry_after_header: str | None = None
     error: str | None = None
+    error_code: DeliveryErrorCode | None = None
     retryable = True
 
+    body = serialize_envelope(envelope)
+    headers = {"Content-Type": "application/json"}
+    if DELIVERY_SIGNING_SECRET:
+        headers[SIGNATURE_HEADER] = sign_body(body, DELIVERY_SIGNING_SECRET)
+
     try:
-        with client.stream("POST", DELIVERY_URL, json=envelope) as response:
+        with client.stream("POST", DELIVERY_URL, content=body, headers=headers) as response:
             response_status = response.status_code
+            error_code = classify_delivery_failure(status_code=response_status)
             if 200 <= response.status_code < 300:
                 retryable = False
             else:
@@ -400,12 +453,15 @@ def send_and_record(
             _drain_response(response, DELIVERY_MAX_RESPONSE_BYTES)
     except SSRFBlockedError as exc:
         error = str(exc)
+        error_code = classify_delivery_failure(error=exc)
         retryable = False
-    except httpx.InvalidURL:
+    except httpx.InvalidURL as exc:
         error = "Invalid destination URL"
+        error_code = classify_delivery_failure(error=exc)
         retryable = False
     except httpx.RequestError as exc:
         error = f"{type(exc).__name__}: {exc}"
+        error_code = classify_delivery_failure(error=exc)
         retryable = True
     finally:
         if owns_client:
@@ -423,9 +479,11 @@ def send_and_record(
         attempt = db.get(DeliveryAttempt, attempt_id)
         if event is None or attempt is None or attempt.status != "processing":
             return None
-        attempt.completed_at = now
+        completed_at = max(now, aware_utc(attempt.started_at))
+        attempt.completed_at = completed_at
         attempt.response_status = response_status
         attempt.error = error
+        attempt.error_code = error_code
         attempt.duration_ms = duration_ms
         event.processing_started_at = None
         event.last_error = error
@@ -434,6 +492,7 @@ def send_and_record(
             outcome = "delivered"
             attempt.status = "delivered"
             event.status = "delivered"
+            event.error_code = None
             event.delivered_at = now
             event.next_attempt_at = None
             terminal_outcome = "delivered"
@@ -445,14 +504,21 @@ def send_and_record(
             upstream_retry_at = parse_retry_after(retry_after_header, now)
             if upstream_retry_at is not None and upstream_retry_at > retry_at:
                 retry_at = upstream_retry_at
+            retry_at = max(retry_at, completed_at)
             attempt.status = "retry_scheduled"
             attempt.next_retry_at = retry_at
             event.status = "retry_scheduled"
+            event.error_code = error_code
             event.next_attempt_at = retry_at
         else:
             outcome = "failed"
             attempt.status = "failed"
             event.status = "failed"
+            event.error_code = (
+                DeliveryErrorCode.MAX_ATTEMPTS_EXHAUSTED
+                if retryable and event.attempts >= MAX_ATTEMPTS
+                else error_code
+            )
             event.next_attempt_at = None
             terminal_outcome = "failed"
             terminal_attempt = "first" if event.attempts == 1 else "retried"
@@ -485,44 +551,193 @@ def start_worker_metrics_server(port: int | None = None, addr: str | None = None
     return server
 
 
+
+def start_worker_health_server(port: int | None = None, addr: str | None = None):
+    """Start private liveness and database readiness probes independently of metrics."""
+    target_port = WORKER_HEALTH_PORT if port is None else port
+    target_addr = WORKER_HEALTH_HOST if addr is None else addr
+    if target_port <= 0:
+        return None
+
+    class ProbeHandler(BaseHTTPRequestHandler):
+        def _respond(self, status_code: int, body: dict[str, str]) -> None:
+            encoded = json.dumps(body).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                if stopping.is_set() or not _worker_is_fresh():
+                    self._respond(503, {"status": "unhealthy"})
+                else:
+                    self._respond(200, {"status": "healthy"})
+                return
+
+            if self.path == "/ready":
+                if stopping.is_set() or not _worker_is_fresh():
+                    self._respond(503, {"status": "unready"})
+                    return
+                try:
+                    with suppress_instrumentation(), SessionLocal() as db:
+                        db.execute(text("SELECT 1"))
+                except SQLAlchemyError:
+                    self._respond(503, {"status": "database_unavailable"})
+                    return
+                self._respond(200, {"status": "ready"})
+                return
+
+            self._respond(404, {"detail": "Not Found"})
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer((target_addr, target_port), ProbeHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(
+        target=server.serve_forever,
+        name="relaygrid-worker-health",
+        daemon=True,
+    )
+    thread.start()
+    logger.info("worker_health_started", extra={"health_host": target_addr, "health_port": target_port})
+    return server
+
+
+def _deliver_if_running(event_id: UUID, attempt_id: UUID, client: httpx.Client) -> None:
+    """Do not start queued deliveries after shutdown has been requested."""
+    if stopping.is_set():
+        return
+    deliver_event(event_id, attempt_id, client)
+
+
+def _record_delivery_future(future: Future[Any]) -> None:
+    if future.cancelled():
+        return
+    try:
+        future.result()
+    except Exception:
+        if metrics_enabled():
+            WORKER_DELIVERY_ERRORS_TOTAL.inc()
+        logger.exception("delivery_worker_error")
+
+
+def _drain_futures(pool: ThreadPoolExecutor, futures: list[Future[Any]]) -> bool:
+    """Wait for a batch, then bound shutdown draining and cancel queued tasks."""
+    pending = set(futures)
+    deadline: float | None = None
+    completed = 0
+
+    while pending:
+        if stopping.is_set() and deadline is None:
+            deadline = time.monotonic() + WORKER_SHUTDOWN_GRACE_SECONDS
+            for future in pending:
+                future.cancel()
+
+        timeout = 0.1
+        if deadline is not None:
+            timeout = max(0.0, min(timeout, deadline - time.monotonic()))
+        done, pending = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+
+        for future in done:
+            if future.cancelled():
+                continue
+            completed += 1
+            _record_delivery_future(future)
+
+        if deadline is not None and pending and time.monotonic() >= deadline:
+            active = sum(not future.done() for future in pending)
+            logger.warning(
+                "worker_shutdown_drain_timeout",
+                extra={"completed": completed, "pending": active},
+            )
+            pool.shutdown(wait=False, cancel_futures=True)
+            return False
+
+    return True
+
+
+
 def run_worker() -> None:
     logger.info(
         "worker_started",
-        extra={"delivery_url": DELIVERY_URL, "max_attempts": MAX_ATTEMPTS, "concurrency": WORKER_CONCURRENCY},
+        extra={"delivery_url": DELIVERY_URL, "signing_enabled": DELIVERY_SIGNING_SECRET is not None, "max_attempts": MAX_ATTEMPTS, "concurrency": WORKER_CONCURRENCY},
     )
+    mark_worker_heartbeat()
+    metrics_server = None
+    health_server = None
+
     metrics_server = start_worker_metrics_server()
+
+    pool = ThreadPoolExecutor(
+        max_workers=WORKER_CONCURRENCY,
+        thread_name_prefix="relaygrid-delivery",
+    )
+    wait_for_pool = True
     next_retention_cleanup = 0.0
     try:
+        metrics_server = start_worker_metrics_server()
+        health_server = start_worker_health_server()
         with build_delivery_client() as client:
             telemetry.instrument_client(client)
-            with ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="relaygrid-delivery") as pool:
-                while not stopping.is_set():
-                    monotonic_now = time.monotonic()
-                    if EVENT_RETENTION_DAYS > 0 and monotonic_now >= next_retention_cleanup:
-                        try:
-                            cleaned = cleanup_terminal_events()
-                            if cleaned:
-                                logger.info("terminal_event_retention_cleanup", extra={"deleted": cleaned})
-                        except Exception as exc:
-                            logger.warning(
-                                "terminal_event_retention_cleanup_failed",
-                                extra={"error": type(exc).__name__},
+
+            while not stopping.is_set():
+                mark_worker_heartbeat()
+
+                monotonic_now = time.monotonic()
+                if EVENT_RETENTION_DAYS > 0 and monotonic_now >= next_retention_cleanup:
+                    try:
+                        cleaned = cleanup_terminal_events()
+                        if cleaned:
+                            logger.info(
+                                "terminal_event_retention_cleanup",
+                                extra={"deleted": cleaned},
                             )
-                        next_retention_cleanup = monotonic_now + EVENT_RETENTION_INTERVAL_SECONDS
-                    if metrics_enabled():
-                        refresh_queue_metrics()
-                    claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
-                    futures = [pool.submit(deliver_event, event_id, attempt_id, client) for event_id, attempt_id in claimed]
-                    for future in as_completed(futures):
-                        try:
-                            future.result()
-                        except Exception:
-                            if metrics_enabled():
-                                WORKER_DELIVERY_ERRORS_TOTAL.inc()
-                            logger.exception("delivery_worker_error")
-                    if not claimed:
-                        stopping.wait(POLL_INTERVAL)
+                    except Exception as exc:
+                        logger.warning(
+                            "terminal_event_retention_cleanup_failed",
+                            extra={"error": type(exc).__name__},
+                        )
+                    next_retention_cleanup = (
+                        monotonic_now + EVENT_RETENTION_INTERVAL_SECONDS
+                    )
+
+                if metrics_enabled():
+                    refresh_queue_metrics()
+
+                claimed = claim_events(
+                    batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY)
+                )
+                mark_worker_heartbeat()
+
+                futures = [
+                    pool.submit(
+                        _deliver_if_running,
+                        event_id,
+                        attempt_id,
+                        client,
+                    )
+                    for event_id, attempt_id in claimed
+                ]
+
+                if futures and not _drain_futures(pool, futures):
+                    wait_for_pool = False
+                    break
+
+                mark_worker_heartbeat()
+
+                if not claimed:
+                    stopping.wait(POLL_INTERVAL)
+
     finally:
+        pool.shutdown(wait=wait_for_pool, cancel_futures=True)
+
+        if health_server is not None:
+            health_server.shutdown()
+            health_server.server_close()
+
         if metrics_server is not None:
             metrics_server.shutdown()
             metrics_server.server_close()
@@ -539,3 +754,4 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
     run_worker()
+    
