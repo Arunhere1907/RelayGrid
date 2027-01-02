@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import logging
 import json
 import random
@@ -14,9 +16,10 @@ import httpx
 from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.trace import SpanKind, StatusCode
 from prometheus_client import start_http_server
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, delete, func, or_, select
 
 from app import telemetry
+from app.delivery.errors import DeliveryErrorCode, classify_delivery_failure
 from app.delivery.network_policy import NetworkPolicy, SSRFBlockedError, SSRFProtectedTransport
 from app.db.database import SessionLocal
 from app.db.models import DeliveryAttempt, Event
@@ -38,6 +41,8 @@ _settings = get_settings()
 _worker_settings = _settings.worker
 
 DELIVERY_URL = _worker_settings.delivery_url
+DELIVERY_SIGNING_SECRET = _worker_settings.delivery_signing_secret
+SIGNATURE_HEADER = "X-RelayGrid-Signature-V1"
 ALLOW_INSECURE_HTTP_DESTINATIONS = _worker_settings.allow_insecure_http_destinations
 DELIVERY_ALLOWED_HOSTS = _worker_settings.delivery_allowed_hosts
 BATCH_SIZE = _worker_settings.batch_size
@@ -54,6 +59,9 @@ WORKER_METRICS_PORT = _worker_settings.metrics_port
 WORKER_SHUTDOWN_GRACE_SECONDS = _worker_settings.shutdown_grace_seconds
 QUEUE_METRICS_REFRESH_SECONDS = _worker_settings.queue_metrics_refresh_seconds
 RETRY_AFTER_MAX_SECONDS = _worker_settings.retry_after_max_seconds
+EVENT_RETENTION_DAYS = _worker_settings.event_retention_days
+EVENT_RETENTION_BATCH_SIZE = _worker_settings.event_retention_batch_size
+EVENT_RETENTION_INTERVAL_SECONDS = _worker_settings.event_retention_interval_seconds
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
@@ -70,6 +78,7 @@ class JsonFormatter(logging.Formatter):
             "duration_ms",
             "error",
             "delivery_url",
+            "signing_enabled",
             "max_attempts",
             "concurrency",
             "signal",
@@ -232,17 +241,20 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
                     .order_by(DeliveryAttempt.attempt_number.desc())
                 ).all()
                 for previous in stale_attempts:
+                    started_at = aware_utc(previous.started_at)
                     previous.status = "interrupted"
                     previous.error = "Worker lease expired before attempt completed"
-                    previous.completed_at = effective_now
+                    previous.error_code = DeliveryErrorCode.LEASE_EXPIRED
+                    previous.completed_at = max(effective_now, started_at)
                     previous.duration_ms = max(
-                        0, int((effective_now - aware_utc(previous.started_at)).total_seconds() * 1000)
+                        0, int((effective_now - started_at).total_seconds() * 1000)
                     )
                     interrupted_count += 1
 
             if event.attempts >= MAX_ATTEMPTS:
                 event.status = "failed"
                 event.last_error = event.last_error or "Maximum delivery attempts exhausted after worker interruption"
+                event.error_code = DeliveryErrorCode.MAX_ATTEMPTS_EXHAUSTED
                 event.processing_started_at = None
                 event.next_attempt_at = None
                 exhausted_count += 1
@@ -250,7 +262,10 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
 
             event.attempts += 1
             event.status = "processing"
+            if is_reclaimed:
+                event.error_code = DeliveryErrorCode.LEASE_EXPIRED
             event.processing_started_at = effective_now
+            event.next_attempt_at = None
             attempt = DeliveryAttempt(event_id=event.id, attempt_number=event.attempts, started_at=effective_now)
             db.add(attempt)
             db.flush()
@@ -277,6 +292,51 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
         ):
             pass
     return claimed
+
+
+def cleanup_terminal_events(now: datetime | None = None, batch_size: int | None = None) -> int:
+    """Delete one bounded batch of terminal events past the configured retention age.
+
+    Delivered events age from ``delivered_at``; failed events age from the most
+    recent completed delivery attempt. Legacy terminal rows without those
+    timestamps fall back to ``created_at``. Event row locks with SKIP LOCKED
+    let multiple PostgreSQL workers clean independent batches concurrently.
+    """
+    if EVENT_RETENTION_DAYS <= 0:
+        return 0
+    limit = EVENT_RETENTION_BATCH_SIZE if batch_size is None else batch_size
+    if limit < 1:
+        raise ValueError("batch_size must be at least 1")
+
+    deleted = 0
+    with SessionLocal() as db, db.begin():
+        effective_now = aware_utc(now) if now is not None else _db_now(db)
+        cutoff = effective_now - timedelta(days=EVENT_RETENTION_DAYS)
+        last_completed_at = (
+            select(func.max(DeliveryAttempt.completed_at))
+            .where(DeliveryAttempt.event_id == Event.id)
+            .correlate(Event)
+            .scalar_subquery()
+        )
+        terminal_at = case(
+            (Event.status == "delivered", func.coalesce(Event.delivered_at, Event.created_at)),
+            else_=func.coalesce(last_completed_at, Event.created_at),
+        )
+        candidates = db.scalars(
+            select(Event)
+            .where(Event.status.in_(("delivered", "failed")), terminal_at <= cutoff)
+            .order_by(terminal_at, Event.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        ).all()
+        event_ids = [event.id for event in candidates]
+        if event_ids:
+            # Explicitly remove attempts as well as relying on PostgreSQL's
+            # ON DELETE CASCADE, keeping behavior consistent with SQLite tests.
+            db.execute(delete(DeliveryAttempt).where(DeliveryAttempt.event_id.in_(event_ids)))
+            result = db.execute(delete(Event).where(Event.id.in_(event_ids)))
+            deleted = result.rowcount or 0
+    return deleted
 
 
 def trace_attributes(event: Event) -> dict[str, str | int]:
@@ -328,6 +388,16 @@ def build_delivery_client(policy: NetworkPolicy | None = None) -> httpx.Client:
     return httpx.Client(timeout=DELIVERY_TIMEOUT, follow_redirects=False, transport=transport)
 
 
+def serialize_envelope(envelope: dict[str, Any]) -> bytes:
+    """Encode the request body. These exact bytes are both signed and sent."""
+    return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def sign_body(body: bytes, secret: str) -> str:
+    """Return the V1 signature header value for a request body."""
+    return "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+
 def send_and_record(
     envelope: dict[str, Any], event_id: UUID, attempt_id: UUID, client: httpx.Client | None
 ) -> str | None:
@@ -338,11 +408,18 @@ def send_and_record(
     response_status: int | None = None
     retry_after_header: str | None = None
     error: str | None = None
+    error_code: DeliveryErrorCode | None = None
     retryable = True
 
+    body = serialize_envelope(envelope)
+    headers = {"Content-Type": "application/json"}
+    if DELIVERY_SIGNING_SECRET:
+        headers[SIGNATURE_HEADER] = sign_body(body, DELIVERY_SIGNING_SECRET)
+
     try:
-        with client.stream("POST", DELIVERY_URL, json=envelope) as response:
+        with client.stream("POST", DELIVERY_URL, content=body, headers=headers) as response:
             response_status = response.status_code
+            error_code = classify_delivery_failure(status_code=response_status)
             if 200 <= response.status_code < 300:
                 retryable = False
             else:
@@ -353,12 +430,15 @@ def send_and_record(
             _drain_response(response, DELIVERY_MAX_RESPONSE_BYTES)
     except SSRFBlockedError as exc:
         error = str(exc)
+        error_code = classify_delivery_failure(error=exc)
         retryable = False
-    except httpx.InvalidURL:
+    except httpx.InvalidURL as exc:
         error = "Invalid destination URL"
+        error_code = classify_delivery_failure(error=exc)
         retryable = False
     except httpx.RequestError as exc:
         error = f"{type(exc).__name__}: {exc}"
+        error_code = classify_delivery_failure(error=exc)
         retryable = True
     finally:
         if owns_client:
@@ -373,9 +453,11 @@ def send_and_record(
         attempt = db.get(DeliveryAttempt, attempt_id)
         if event is None or attempt is None or attempt.status != "processing":
             return None
-        attempt.completed_at = now
+        completed_at = max(now, aware_utc(attempt.started_at))
+        attempt.completed_at = completed_at
         attempt.response_status = response_status
         attempt.error = error
+        attempt.error_code = error_code
         attempt.duration_ms = duration_ms
         event.processing_started_at = None
         event.last_error = error
@@ -384,6 +466,7 @@ def send_and_record(
             outcome = "delivered"
             attempt.status = "delivered"
             event.status = "delivered"
+            event.error_code = None
             event.delivered_at = now
             event.next_attempt_at = None
         elif retryable and event.attempts < MAX_ATTEMPTS:
@@ -393,14 +476,21 @@ def send_and_record(
             upstream_retry_at = parse_retry_after(retry_after_header, now)
             if upstream_retry_at is not None and upstream_retry_at > retry_at:
                 retry_at = upstream_retry_at
+            retry_at = max(retry_at, completed_at)
             attempt.status = "retry_scheduled"
             attempt.next_retry_at = retry_at
             event.status = "retry_scheduled"
+            event.error_code = error_code
             event.next_attempt_at = retry_at
         else:
             outcome = "failed"
             attempt.status = "failed"
             event.status = "failed"
+            event.error_code = (
+                DeliveryErrorCode.MAX_ATTEMPTS_EXHAUSTED
+                if retryable and event.attempts >= MAX_ATTEMPTS
+                else error_code
+            )
             event.next_attempt_at = None
         outcome = attempt.status
 
@@ -482,17 +572,33 @@ def _drain_futures(pool: ThreadPoolExecutor, futures: list[Future[Any]]) -> bool
 def run_worker() -> None:
     logger.info(
         "worker_started",
-        extra={"delivery_url": DELIVERY_URL, "max_attempts": MAX_ATTEMPTS, "concurrency": WORKER_CONCURRENCY},
+        extra={"delivery_url": DELIVERY_URL, "signing_enabled": DELIVERY_SIGNING_SECRET is not None, "max_attempts": MAX_ATTEMPTS, "concurrency": WORKER_CONCURRENCY},
     )
     metrics_server = start_worker_metrics_server()
+
     pool = ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="relaygrid-delivery")
     wait_for_pool = True
+    next_retention_cleanup = 0.0
     try:
         with build_delivery_client() as client:
             telemetry.instrument_client(client)
             while not stopping.is_set():
+                monotonic_now = time.monotonic()
+                if EVENT_RETENTION_DAYS > 0 and monotonic_now >= next_retention_cleanup:
+                    try:
+                        cleaned = cleanup_terminal_events()
+                        if cleaned:
+                            logger.info("terminal_event_retention_cleanup", extra={"deleted": cleaned})
+                    except Exception as exc:
+                        logger.warning(
+                            "terminal_event_retention_cleanup_failed",
+                            extra={"error": type(exc).__name__},
+                        )
+                    next_retention_cleanup = monotonic_now + EVENT_RETENTION_INTERVAL_SECONDS
+
                 if metrics_enabled():
                     refresh_queue_metrics()
+
                 claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
                 futures = [
                     pool.submit(_deliver_if_running, event_id, attempt_id, client)
@@ -503,6 +609,7 @@ def run_worker() -> None:
                     break
                 if not claimed:
                     stopping.wait(POLL_INTERVAL)
+
     finally:
         pool.shutdown(wait=wait_for_pool, cancel_futures=True)
         if metrics_server is not None:
@@ -521,3 +628,4 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
     run_worker()
+    

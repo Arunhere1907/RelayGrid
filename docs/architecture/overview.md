@@ -47,6 +47,28 @@ stateDiagram-v2
 
 Note: Replaying an event via `POST /v1/events/{id}/replay` creates a **new** `pending` event rather than mutating the original terminal event.
 
+## State-Dependent Timestamp Invariants
+
+PostgreSQL (`migrations/0005_timestamp_invariants.sql`) and SQLAlchemy model metadata (`app/db/models.py`) enforce valid timestamp combinations for every `events` and `delivery_attempts` state:
+
+### `events` (`ck_events_timestamp_invariants`)
+
+| `status` | `processing_started_at` | `next_attempt_at` | `delivered_at` |
+| --- | --- | --- | --- |
+| `pending` | `NULL` | `NULL` | `NULL` |
+| `processing` | `NOT NULL` | `NULL` | `NULL` |
+| `retry_scheduled` | `NULL` | `NOT NULL` | `NULL` |
+| `delivered` | `NULL` | `NULL` | `NOT NULL` |
+| `failed` | `NULL` | `NULL` | `NULL` |
+
+### `delivery_attempts` (`ck_delivery_attempts_timestamp_invariants`)
+
+| `status` | `completed_at` | `next_retry_at` | Ordering |
+| --- | --- | --- | --- |
+| `processing` | `NULL` | `NULL` | — |
+| `retry_scheduled` | `NOT NULL` | `NOT NULL` | `completed_at >= started_at` and `next_retry_at >= completed_at` |
+| `delivered`, `failed`, `interrupted` | `NOT NULL` | `NULL` | `completed_at >= started_at` |
+
 ## Delivery Semantics
 
 RelayGrid provides **at-least-once** HTTP delivery:
@@ -60,4 +82,5 @@ RelayGrid provides **at-least-once** HTTP delivery:
 
 - Outbound delivery currently targets a single configured `DELIVERY_URL`; persistent multi-destination routing and HMAC signing are tracked in open roadmap issues (#9, #13).
 - Authentication currently uses a single shared `RELAYGRID_API_KEY`; tenant isolation and scoped credentials are tracked in #14.
-- Rate limiting (#10), event retention (#28), and migration version tracking (#30) are planned next steps.
+- Replay operations are recorded in the append-only audit log; destination and credential audit actions can be added when those APIs land.
+- Rate limiting (#10) and event retention (#28) are planned next steps.
