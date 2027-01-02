@@ -435,7 +435,7 @@ def send_and_record(
     retryable = True
 
     body = serialize_envelope(envelope)
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", "Idempotency-Key": str(event_id)}
     if DELIVERY_SIGNING_SECRET:
         headers[SIGNATURE_HEADER] = sign_body(body, DELIVERY_SIGNING_SECRET)
 
