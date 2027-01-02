@@ -12,7 +12,7 @@ ON CONFLICT (id) DO NOTHING;
 CREATE TABLE IF NOT EXISTS api_credentials (
     id uuid PRIMARY KEY,
     tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    key_hash varchar(64) NOT NULL UNIQUE,
+    key_hash varchar(128) NOT NULL UNIQUE,
     key_prefix varchar(16) NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     revoked_at timestamptz

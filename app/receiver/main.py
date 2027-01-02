@@ -409,6 +409,41 @@ class DataJobResponse(BaseModel):
     artifact_url: str | None = None
 
 
+SCRYPT_N = 2**14
+SCRYPT_R = 8
+SCRYPT_P = 1
+
+
+def hash_api_key(raw_key: str) -> str:
+    salt = secrets.token_bytes(16)
+    derived = hashlib.scrypt(
+        raw_key.encode("utf-8"),
+        salt=salt,
+        n=SCRYPT_N,
+        r=SCRYPT_R,
+        p=SCRYPT_P,
+        dklen=32,
+    )
+    return f"scrypt${salt.hex()}${derived.hex()}"
+
+
+def verify_api_key(raw_key: str, stored_hash: str) -> bool:
+    parts = stored_hash.split("$")
+    if len(parts) != 3 or parts[0] != "scrypt":
+        return False
+    salt = bytes.fromhex(parts[1])
+    expected = bytes.fromhex(parts[2])
+    actual = hashlib.scrypt(
+        raw_key.encode("utf-8"),
+        salt=salt,
+        n=SCRYPT_N,
+        r=SCRYPT_R,
+        p=SCRYPT_P,
+        dklen=len(expected),
+    )
+    return hmac.compare_digest(actual, expected)
+
+
 async def require_api_key(
     x_api_key: str | None = Header(default=None),
     db: Session = Depends(get_db),
@@ -419,12 +454,16 @@ async def require_api_key(
     ):
         return TenantPrincipal(tenant_id=LEGACY_TENANT_ID, legacy=True)
     if x_api_key is not None:
-        key_hash = hashlib.sha256(x_api_key.encode("utf-8")).hexdigest()
-        credential = db.scalar(
-            select(ApiCredential).where(ApiCredential.key_hash == key_hash, ApiCredential.revoked_at.is_(None))
-        )
-        if credential is not None:
-            return TenantPrincipal(tenant_id=credential.tenant_id, credential_id=credential.id)
+        prefix = x_api_key[:12]
+        candidates = db.scalars(
+            select(ApiCredential).where(
+                ApiCredential.key_prefix == prefix,
+                ApiCredential.revoked_at.is_(None),
+            )
+        ).all()
+        for credential in candidates:
+            if verify_api_key(x_api_key, credential.key_hash):
+                return TenantPrincipal(tenant_id=credential.tenant_id, credential_id=credential.id)
     if auth_disabled() and expected in (None, ""):
         return TenantPrincipal(tenant_id=LEGACY_TENANT_ID, legacy=True)
     raise HTTPException(status_code=401, detail="Invalid or missing API key")
@@ -543,7 +582,7 @@ def create_tenant(
     raw_key = f"rgk_{secrets.token_urlsafe(32)}"
     credential = ApiCredential(
         tenant_id=tenant_id,
-        key_hash=hashlib.sha256(raw_key.encode("utf-8")).hexdigest(),
+        key_hash=hash_api_key(raw_key),
         key_prefix=raw_key[:12],
     )
     db.add(tenant)
