@@ -3,7 +3,6 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import http.server
-import json
 from pathlib import Path
 import threading
 from threading import Barrier, Event as Signal
