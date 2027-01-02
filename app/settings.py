@@ -62,6 +62,9 @@ class WorkerSettings:
     retry_after_max_seconds: float = 86_400.0
     metrics_host: str = "127.0.0.1"
     metrics_port: int = 9000
+    health_host: str = "0.0.0.0"
+    health_port: int = 9001
+    health_max_stall_seconds: float = 35.0
     queue_metrics_refresh_seconds: float = 15.0
     event_retention_days: int = 30
     event_retention_batch_size: int = 100
@@ -263,9 +266,21 @@ def _parse_api_settings(env: Mapping[str, str]) -> ApiSettings:
 
 def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
     delivery_timeout = _parse_float(env, "DELIVERY_TIMEOUT_SECONDS", 10.0, min_value=0.1)
+
+    poll_interval = _parse_float(env, "WORKER_POLL_INTERVAL", 2.0, min_value=0.1)
+    health_port = _parse_int(env, "WORKER_HEALTH_PORT", 9001, min_value=1, max_value=65535)
+    metrics_port = _parse_int(env, "WORKER_METRICS_PORT", 9000, min_value=0, max_value=65535)
+    metrics_enabled = parse_bool_str(
+        env.get("METRICS_ENABLED"), name="METRICS_ENABLED", default=True
+    )
+    if metrics_enabled and health_port > 0 and health_port == metrics_port:
+        raise SettingsError("WORKER_HEALTH_PORT must differ from WORKER_METRICS_PORT")
+    health_min_stall = delivery_timeout + poll_interval
+
     shutdown_grace = _parse_float(
         env, "WORKER_SHUTDOWN_GRACE_SECONDS", 20.0, min_value=delivery_timeout
     )
+
     min_lease = delivery_timeout + 1.0
     processing_lease = _parse_float(env, "PROCESSING_LEASE_SECONDS", 60.0, min_value=min_lease)
 
@@ -292,14 +307,22 @@ def _parse_worker_settings(env: Mapping[str, str]) -> WorkerSettings:
         max_delivery_attempts=_parse_int(env, "MAX_DELIVERY_ATTEMPTS", 5, min_value=1),
         batch_size=_parse_int(env, "WORKER_BATCH_SIZE", 10, min_value=1),
         concurrency=_parse_int(env, "WORKER_CONCURRENCY", 4, min_value=1),
-        poll_interval_seconds=_parse_float(env, "WORKER_POLL_INTERVAL", 2.0, min_value=0.1),
+        poll_interval_seconds=poll_interval,
         retry_backoff_base_seconds=retry_base,
         retry_backoff_max_seconds=retry_max,
         retry_after_max_seconds=_parse_float(
             env, "RETRY_AFTER_MAX_SECONDS", 86_400.0, min_value=0.0
         ),
         metrics_host=_parse_non_empty_str(env, "WORKER_METRICS_HOST", "127.0.0.1"),
-        metrics_port=_parse_int(env, "WORKER_METRICS_PORT", 9000, min_value=0, max_value=65535),
+        metrics_port=metrics_port,
+        health_host=_parse_non_empty_str(env, "WORKER_HEALTH_HOST", "0.0.0.0"),
+        health_port=health_port,
+        health_max_stall_seconds=_parse_float(
+            env,
+            "WORKER_HEALTH_MAX_STALL_SECONDS",
+            max(35.0, health_min_stall),
+            min_value=health_min_stall,
+        ),
         queue_metrics_refresh_seconds=_parse_float(
             env, "QUEUE_METRICS_REFRESH_SECONDS", 15.0, min_value=0.1
         ),

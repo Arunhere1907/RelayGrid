@@ -60,6 +60,9 @@ point-in-time recovery guidance, see the [backup and restore runbook](backup-res
 | `WORKER_SHUTDOWN_GRACE_SECONDS` | `20` | Must be at least `DELIVERY_TIMEOUT_SECONDS` |
 | `WORKER_STOP_GRACE_PERIOD` | `30s` | Must exceed the worker shutdown drain grace |
 | `WORKER_METRICS_PORT` | `0` (Render) or `9000` (internal) | Avoid exposing worker port publicly |
+| `WORKER_HEALTH_HOST` | `0.0.0.0` | Bind probes to the worker's private network interface |
+| `WORKER_HEALTH_PORT` | `9001` | Keep private; must differ from the worker metrics port |
+| `WORKER_HEALTH_MAX_STALL_SECONDS` | `35` | Must allow at least the delivery timeout plus polling interval |
 
 ### Frontend (Vercel Project Settings)
 
