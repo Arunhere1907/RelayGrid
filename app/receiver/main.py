@@ -9,7 +9,7 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from enum import StrEnum
+from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
@@ -227,7 +227,7 @@ app.add_middleware(
 EventStatus = Literal["pending", "processing", "retry_scheduled", "delivered", "failed"]
 
 
-class AuditAction(StrEnum):
+class AuditAction(str, Enum):
     EVENT_REPLAYED = "event.replayed"
     DESTINATION_CREATED = "destination.created"
     DESTINATION_UPDATED = "destination.updated"
