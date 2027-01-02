@@ -545,7 +545,7 @@ def create_event(
         response.status_code = 200
         record_ingestion("duplicate")
         logger.info("event_duplicate", extra={"fields": fields})
-        return schema(existing)
+        return event_response(existing)
 
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id
