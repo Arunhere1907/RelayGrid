@@ -68,6 +68,14 @@ class Event(Base):
             ["event_schema_versions.schema_id", "event_schema_versions.version"],
             name="fk_events_schema_version",
         ),
+        Index(
+            "ix_events_tenant_idempotency_key",
+            "tenant_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+        ),
     )
 
     id = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -94,16 +102,6 @@ class Event(Base):
     payload_sha256 = mapped_column(String(64), nullable=True)
     schema_id = mapped_column(String(255), nullable=True)
     schema_version = mapped_column(Integer, nullable=True)
-    __table_args__ = (
-        Index(
-            "ix_events_tenant_idempotency_key",
-            "tenant_id",
-            "idempotency_key",
-            unique=True,
-            postgresql_where=text("idempotency_key IS NOT NULL"),
-            sqlite_where=text("idempotency_key IS NOT NULL"),
-        ),
-    )
 
 
 class EventSchemaVersion(Base):
