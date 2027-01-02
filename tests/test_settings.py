@@ -27,6 +27,7 @@ def test_defaults_with_database_url():
     assert settings.worker.allow_insecure_http_destinations is False
     assert settings.worker.delivery_allowed_hosts == ()
     assert settings.worker.delivery_timeout_seconds == 10.0
+    assert settings.worker.shutdown_grace_seconds == 20.0
     assert settings.worker.delivery_max_response_bytes == 65_536
     assert settings.worker.processing_lease_seconds == 60.0
     assert settings.worker.max_delivery_attempts == 5
@@ -67,6 +68,7 @@ def test_env_example_preserves_valid_defaults():
     assert settings.worker.max_delivery_attempts == 5
     assert settings.worker.poll_interval_seconds == 2.0
     assert settings.worker.delivery_timeout_seconds == 10.0
+    assert settings.worker.shutdown_grace_seconds == 20.0
     assert settings.worker.delivery_max_response_bytes == 65_536
     assert settings.worker.processing_lease_seconds == 60.0
     assert settings.worker.retry_backoff_base_seconds == 2.0
@@ -99,6 +101,7 @@ def test_valid_overrides_and_component_database_config():
             "ALLOW_INSECURE_HTTP_DESTINATIONS": "true",
             "DELIVERY_ALLOWED_HOSTS": "api:8000, 127.0.0.1:8001 ",
             "DELIVERY_TIMEOUT_SECONDS": "5.5",
+            "WORKER_SHUTDOWN_GRACE_SECONDS": "12",
             "DELIVERY_MAX_RESPONSE_BYTES": "0",
             "PROCESSING_LEASE_SECONDS": "6.5",
             "MAX_DELIVERY_ATTEMPTS": "8",
@@ -130,6 +133,7 @@ def test_valid_overrides_and_component_database_config():
     assert settings.worker.allow_insecure_http_destinations is True
     assert settings.worker.delivery_allowed_hosts == ("api:8000", "127.0.0.1:8001")
     assert settings.worker.delivery_timeout_seconds == 5.5
+    assert settings.worker.shutdown_grace_seconds == 12.0
     assert settings.worker.delivery_max_response_bytes == 0
     assert settings.worker.processing_lease_seconds == 6.5
     assert settings.worker.max_delivery_attempts == 8
@@ -215,6 +219,7 @@ def test_invalid_numeric_types_fail_with_setting_name(key, value):
         ({"MAX_DELIVERY_ATTEMPTS": "0"}, "MAX_DELIVERY_ATTEMPTS"),
         ({"WORKER_POLL_INTERVAL": "0.05"}, "WORKER_POLL_INTERVAL"),
         ({"DELIVERY_TIMEOUT_SECONDS": "0"}, "DELIVERY_TIMEOUT_SECONDS"),
+        ({"DELIVERY_TIMEOUT_SECONDS": "10", "WORKER_SHUTDOWN_GRACE_SECONDS": "9"}, "WORKER_SHUTDOWN_GRACE_SECONDS"),
         ({"DELIVERY_MAX_RESPONSE_BYTES": "-1"}, "DELIVERY_MAX_RESPONSE_BYTES"),
         (
             {"DELIVERY_TIMEOUT_SECONDS": "10", "PROCESSING_LEASE_SECONDS": "10"},

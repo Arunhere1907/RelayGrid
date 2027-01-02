@@ -6,7 +6,7 @@ import random
 import signal
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -56,6 +56,7 @@ BACKOFF_BASE = _worker_settings.retry_backoff_base_seconds
 BACKOFF_MAX = _worker_settings.retry_backoff_max_seconds
 WORKER_METRICS_HOST = _worker_settings.metrics_host
 WORKER_METRICS_PORT = _worker_settings.metrics_port
+WORKER_SHUTDOWN_GRACE_SECONDS = _worker_settings.shutdown_grace_seconds
 QUEUE_METRICS_REFRESH_SECONDS = _worker_settings.queue_metrics_refresh_seconds
 RETRY_AFTER_MAX_SECONDS = _worker_settings.retry_after_max_seconds
 EVENT_RETENTION_DAYS = _worker_settings.event_retention_days
@@ -83,6 +84,8 @@ class JsonFormatter(logging.Formatter):
             "signal",
             "metrics_host",
             "metrics_port",
+            "completed",
+            "pending",
         ):
             if hasattr(record, key):
                 data[key] = getattr(record, key)
@@ -513,44 +516,102 @@ def start_worker_metrics_server(port: int | None = None, addr: str | None = None
     return server
 
 
+def _deliver_if_running(event_id: UUID, attempt_id: UUID, client: httpx.Client) -> None:
+    """Do not start queued deliveries after shutdown has been requested."""
+    if stopping.is_set():
+        return
+    deliver_event(event_id, attempt_id, client)
+
+
+def _record_delivery_future(future: Future[Any]) -> None:
+    if future.cancelled():
+        return
+    try:
+        future.result()
+    except Exception:
+        if metrics_enabled():
+            WORKER_DELIVERY_ERRORS_TOTAL.inc()
+        logger.exception("delivery_worker_error")
+
+
+def _drain_futures(pool: ThreadPoolExecutor, futures: list[Future[Any]]) -> bool:
+    """Wait for a batch, then bound shutdown draining and cancel queued tasks."""
+    pending = set(futures)
+    deadline: float | None = None
+    completed = 0
+
+    while pending:
+        if stopping.is_set() and deadline is None:
+            deadline = time.monotonic() + WORKER_SHUTDOWN_GRACE_SECONDS
+            for future in pending:
+                future.cancel()
+
+        timeout = 0.1
+        if deadline is not None:
+            timeout = max(0.0, min(timeout, deadline - time.monotonic()))
+        done, pending = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+
+        for future in done:
+            if future.cancelled():
+                continue
+            completed += 1
+            _record_delivery_future(future)
+
+        if deadline is not None and pending and time.monotonic() >= deadline:
+            active = sum(not future.done() for future in pending)
+            logger.warning(
+                "worker_shutdown_drain_timeout",
+                extra={"completed": completed, "pending": active},
+            )
+            pool.shutdown(wait=False, cancel_futures=True)
+            return False
+
+    return True
+
+
 def run_worker() -> None:
     logger.info(
         "worker_started",
         extra={"delivery_url": DELIVERY_URL, "signing_enabled": DELIVERY_SIGNING_SECRET is not None, "max_attempts": MAX_ATTEMPTS, "concurrency": WORKER_CONCURRENCY},
     )
     metrics_server = start_worker_metrics_server()
+
+    pool = ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="relaygrid-delivery")
+    wait_for_pool = True
     next_retention_cleanup = 0.0
     try:
         with build_delivery_client() as client:
             telemetry.instrument_client(client)
-            with ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="relaygrid-delivery") as pool:
-                while not stopping.is_set():
-                    monotonic_now = time.monotonic()
-                    if EVENT_RETENTION_DAYS > 0 and monotonic_now >= next_retention_cleanup:
-                        try:
-                            cleaned = cleanup_terminal_events()
-                            if cleaned:
-                                logger.info("terminal_event_retention_cleanup", extra={"deleted": cleaned})
-                        except Exception as exc:
-                            logger.warning(
-                                "terminal_event_retention_cleanup_failed",
-                                extra={"error": type(exc).__name__},
-                            )
-                        next_retention_cleanup = monotonic_now + EVENT_RETENTION_INTERVAL_SECONDS
-                    if metrics_enabled():
-                        refresh_queue_metrics()
-                    claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
-                    futures = [pool.submit(deliver_event, event_id, attempt_id, client) for event_id, attempt_id in claimed]
-                    for future in as_completed(futures):
-                        try:
-                            future.result()
-                        except Exception:
-                            if metrics_enabled():
-                                WORKER_DELIVERY_ERRORS_TOTAL.inc()
-                            logger.exception("delivery_worker_error")
-                    if not claimed:
-                        stopping.wait(POLL_INTERVAL)
+            while not stopping.is_set():
+                monotonic_now = time.monotonic()
+                if EVENT_RETENTION_DAYS > 0 and monotonic_now >= next_retention_cleanup:
+                    try:
+                        cleaned = cleanup_terminal_events()
+                        if cleaned:
+                            logger.info("terminal_event_retention_cleanup", extra={"deleted": cleaned})
+                    except Exception as exc:
+                        logger.warning(
+                            "terminal_event_retention_cleanup_failed",
+                            extra={"error": type(exc).__name__},
+                        )
+                    next_retention_cleanup = monotonic_now + EVENT_RETENTION_INTERVAL_SECONDS
+
+                if metrics_enabled():
+                    refresh_queue_metrics()
+
+                claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
+                futures = [
+                    pool.submit(_deliver_if_running, event_id, attempt_id, client)
+                    for event_id, attempt_id in claimed
+                ]
+                if futures and not _drain_futures(pool, futures):
+                    wait_for_pool = False
+                    break
+                if not claimed:
+                    stopping.wait(POLL_INTERVAL)
+
     finally:
+        pool.shutdown(wait=wait_for_pool, cancel_futures=True)
         if metrics_server is not None:
             metrics_server.shutdown()
             metrics_server.server_close()

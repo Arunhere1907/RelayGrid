@@ -5,6 +5,8 @@ import json
 import logging
 from pathlib import Path
 from random import Random
+from threading import Event as SignalEvent, Thread
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -22,6 +24,148 @@ def make_event(factory, **values):
         db.commit()
         db.refresh(event)
         return event.id
+
+
+def test_worker_shutdown_drains_inflight_delivery_and_closes_metrics(monkeypatch):
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    started = SignalEvent()
+    release = SignalEvent()
+    completed = SignalEvent()
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeMetricsServer:
+        def __init__(self):
+            self.shutdown_called = False
+            self.close_called = False
+
+        def shutdown(self):
+            self.shutdown_called = True
+
+        def server_close(self):
+            self.close_called = True
+
+    server = FakeMetricsServer()
+
+    def deliver(*_args):
+        started.set()
+        assert release.wait(2)
+        completed.set()
+
+    monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: server)
+    monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
+    monkeypatch.setattr(worker.telemetry, "instrument_client", lambda _client: None)
+    monkeypatch.setattr(worker, "claim_events", lambda **_kwargs: [("event", "attempt")])
+    monkeypatch.setattr(worker, "deliver_event", deliver)
+    worker.stopping.clear()
+    worker_thread = Thread(target=worker.run_worker)
+    worker_thread.start()
+
+    try:
+        assert started.wait(1)
+        worker.stopping.set()
+        release.set()
+        worker_thread.join(1)
+        assert not worker_thread.is_alive()
+        assert completed.is_set()
+        assert server.shutdown_called
+        assert server.close_called
+    finally:
+        release.set()
+        worker.stopping.clear()
+
+
+def test_worker_shutdown_timeout_logs_counts_and_closes_metrics(monkeypatch, caplog):
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    monkeypatch.setattr(worker, "WORKER_SHUTDOWN_GRACE_SECONDS", 0.01)
+    started = SignalEvent()
+    release = SignalEvent()
+    completed = SignalEvent()
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeMetricsServer:
+        def __init__(self):
+            self.shutdown_called = False
+            self.close_called = False
+
+        def shutdown(self):
+            self.shutdown_called = True
+
+        def server_close(self):
+            self.close_called = True
+
+    server = FakeMetricsServer()
+
+    def deliver(*_args):
+        started.set()
+        release.wait(2)
+        completed.set()
+
+    monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: server)
+    monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
+    monkeypatch.setattr(worker.telemetry, "instrument_client", lambda _client: None)
+    monkeypatch.setattr(worker, "claim_events", lambda **_kwargs: [("event", "attempt")])
+    monkeypatch.setattr(worker, "deliver_event", deliver)
+    worker.stopping.clear()
+    worker_thread = Thread(target=worker.run_worker)
+    worker_thread.start()
+
+    try:
+        assert started.wait(1)
+        with caplog.at_level(logging.WARNING, logger="relaygrid.worker"):
+            worker.stopping.set()
+            worker_thread.join(1)
+        assert not worker_thread.is_alive()
+        assert server.shutdown_called
+        assert server.close_called
+        drain_record = next(
+            record for record in caplog.records if record.getMessage() == "worker_shutdown_drain_timeout"
+        )
+        assert drain_record.completed == 0
+        assert drain_record.pending == 1
+        assert not hasattr(drain_record, "delivery_url")
+        assert "secret" not in drain_record.getMessage()
+    finally:
+        release.set()
+        worker.stopping.clear()
+    assert completed.wait(1)
+
+
+def test_shutdown_drain_cancels_queued_delivery_futures(monkeypatch):
+    monkeypatch.setattr(worker, "WORKER_SHUTDOWN_GRACE_SECONDS", 0.01)
+    running_started = SignalEvent()
+    release_running = SignalEvent()
+    queued_started = SignalEvent()
+    worker.stopping.clear()
+
+    def running_task():
+        running_started.set()
+        release_running.wait(2)
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    running = pool.submit(running_task)
+    assert running_started.wait(1)
+    queued = pool.submit(queued_started.set)
+    worker.stopping.set()
+    try:
+        assert worker._drain_futures(pool, [running, queued]) is False
+        assert queued.cancelled()
+        assert not queued_started.is_set()
+    finally:
+        release_running.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        worker.stopping.clear()
 
 
 def test_claim_and_successful_delivery_are_recorded(database, monkeypatch):
