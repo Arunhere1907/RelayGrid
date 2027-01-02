@@ -175,9 +175,19 @@ def test_claim_and_successful_delivery_are_recorded(database, monkeypatch):
     assert len(claimed) == 1
     assert claimed[0][0] == event_id
 
-    transport = httpx.MockTransport(lambda request: httpx.Response(204))
+    captured_headers = []
+
+    def handler(request):
+        captured_headers.append(dict(request.headers))
+        return httpx.Response(204)
+
+    transport = httpx.MockTransport(handler)
     with httpx.Client(transport=transport) as client:
         worker.deliver_event(*claimed[0], client=client)
+
+    assert captured_headers == [
+        {**captured_headers[0], "idempotency-key": str(event_id)}
+    ]
 
     with database() as db:
         event = db.get(Event, event_id)
