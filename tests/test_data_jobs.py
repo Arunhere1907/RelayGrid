@@ -89,6 +89,7 @@ def test_cross_tenant_isolation_for_events_jobs_and_artifacts(tenant_env):
 
     # Add a delivery attempt and replay lineage for tenant A
     with database() as db:
+        now = datetime.now(timezone.utc)
         db.add(
             DeliveryAttempt(
                 event_id=UUID(evt_a_id),
@@ -96,6 +97,8 @@ def test_cross_tenant_isolation_for_events_jobs_and_artifacts(tenant_env):
                 status="delivered",
                 response_status=200,
                 duration_ms=42,
+                started_at=now,
+                completed_at=now,
             )
         )
         db.commit()
@@ -219,7 +222,16 @@ def test_deletion_is_idempotent_retains_audit_logs_and_respects_legal_hold(tenan
     client.post("/v1/events", json={"event_type": "user.keep", "payload": {"ok": True}}, headers=headers_b)
 
     with database() as db:
-        db.add(DeliveryAttempt(event_id=UUID(evt_a), attempt_number=1, status="failed"))
+        now = datetime.now(timezone.utc)
+        db.add(
+            DeliveryAttempt(
+                event_id=UUID(evt_a),
+                attempt_number=1,
+                status="failed",
+                started_at=now,
+                completed_at=now,
+            )
+        )
         db.commit()
 
     # Enable legal hold -> deletion creation blocked

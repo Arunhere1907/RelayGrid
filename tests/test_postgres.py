@@ -531,7 +531,7 @@ def test_retry_matches_what_jsonb_returns(postgres):
         response = Response(status_code=202)
         with postgres() as db:
             try:
-                receiver.create_event(body, request, response, idempotency_key=key, db=db, _=None)
+                receiver.create_event(body, request, response, idempotency_key=key, db=db, principal=None)
             except HTTPException as exc:
                 return exc.status_code
         return response.status_code
