@@ -7,7 +7,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from enum import StrEnum
+from enum import Enum
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
@@ -222,7 +222,7 @@ app.add_middleware(
 EventStatus = Literal["pending", "processing", "retry_scheduled", "delivered", "failed"]
 
 
-class AuditAction(StrEnum):
+class AuditAction(str, Enum):
     EVENT_REPLAYED = "event.replayed"
     DESTINATION_CREATED = "destination.created"
     DESTINATION_UPDATED = "destination.updated"
@@ -368,13 +368,9 @@ async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
 
 
 def request_id_for(request: Request) -> str:
-def request_id_for(request: Request) -> str:
     return resolve_request_id(request)
 
 
-def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
-    return (
-        existing.event_type == event_data.event_type
 def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
     return (
         existing.event_type == event_data.event_type
@@ -382,7 +378,6 @@ def idempotent_event_matches(existing: Event, event_data: EventCreate) -> bool:
         and existing.schema_id == event_data.schema_id
         # A retry that names no version keeps the one the event was accepted with.
         and event_data.schema_version in (None, existing.schema_version)
-    )
     )
 
 
@@ -452,19 +447,53 @@ def health_check(db: Session = Depends(get_db)):
 def readiness_check(db: Session = Depends(get_db)):
     try:
         with suppress_instrumentation():
+            # Verify events table schema
             db.execute(
                 text(
                     "SELECT id, event_type, payload, status, attempts, next_attempt_at, "
                     "last_error, created_at, delivered_at, idempotency_key, request_id, "
                     "processing_started_at, traceparent, replay_idempotency_key, "
-                    "replay_source_id, payload_sha256, schema_id, schema_version "
+                    "replay_source_id, payload_sha256, schema_id, schema_version, "
+                    "tenant_id, error_code "
                     "FROM events LIMIT 1"
                 )
             )
+            # Verify delivery_attempts table schema
             db.execute(
                 text(
                     "SELECT id, event_id, attempt_number, status, started_at, completed_at, "
-                    "response_status, error, duration_ms, next_retry_at FROM delivery_attempts LIMIT 1"
+                    "response_status, error, duration_ms, next_retry_at, error_code "
+                    "FROM delivery_attempts LIMIT 1"
+                )
+            )
+            # Verify audit_logs table schema
+            db.execute(
+                text(
+                    "SELECT id, occurred_at, action, resource_type, resource_id, "
+                    "actor_id, request_id, audit_metadata, tenant_id "
+                    "FROM audit_logs LIMIT 1"
+                )
+            )
+            # Verify tenants table schema
+            db.execute(
+                text(
+                    "SELECT id, name, created_at, legal_hold "
+                    "FROM tenants LIMIT 1"
+                )
+            )
+            # Verify api_credentials table schema
+            db.execute(
+                text(
+                    "SELECT id, tenant_id, key_hash, key_prefix, created_at, revoked_at "
+                    "FROM api_credentials LIMIT 1"
+                )
+            )
+            # Verify event_schemas table schema
+            db.execute(
+                text(
+                    "SELECT id, created_at, updated_at, name, version, "
+                    "json_schema, is_active "
+                    "FROM event_schemas LIMIT 1"
                 )
             )
     except SQLAlchemyError:
