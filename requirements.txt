@@ -1,11 +1,11 @@
-annotated-doc==0.0.7
+annotated-doc>=0.0.1,<0.0.7  # 0.0.7 requires Python 3.11+
 annotated-types==0.8.0
 anyio==4.16.0
 attrs==26.2.0
 certifi==2026.11.20
 charset-normalizer==3.5.3
 click==8.5.1
-fastapi==0.168.5
+fastapi~=0.162.0  # >=0.163 requires Python 3.11+
 googleapis-common-protos==1.76.0
 greenlet==3.5.6
 h11==0.16.0
@@ -31,16 +31,15 @@ prometheus-client==0.27.0
 protobuf==7.37.1
 psycopg==3.3.11
 psycopg-binary==3.3.11
-pydantic==2.14.4
-pydantic_core==2.50.5
+pydantic~=2.10.0  # >=2.11 requires Python 3.11+
 python-dotenv==1.2.5
 referencing==0.37.0
 requests==2.34.2
-rpds-py==2026.12.2
-SQLAlchemy==2.1.10
-starlette==1.11.2
+rpds-py~=0.30.0  # 2026.x requires Python 3.12+
+SQLAlchemy~=2.0.0  # 2.1.x requires Python 3.11+
+starlette~=1.7.0  # Match fastapi version
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 urllib3==2.8.1
-uvicorn==0.58.0
+uvicorn~=0.33.0  # >=0.34 requires Python 3.11+
 wrapt==2.5.2

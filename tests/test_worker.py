@@ -5,10 +5,13 @@ import json
 import logging
 from pathlib import Path
 from random import Random
+from threading import Event as SignalEvent, Thread
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from app.db.models import DeliveryAttempt, Event
 from app.worker import main as worker
@@ -21,6 +24,148 @@ def make_event(factory, **values):
         db.commit()
         db.refresh(event)
         return event.id
+
+
+def test_worker_shutdown_drains_inflight_delivery_and_closes_metrics(monkeypatch):
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    started = SignalEvent()
+    release = SignalEvent()
+    completed = SignalEvent()
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeMetricsServer:
+        def __init__(self):
+            self.shutdown_called = False
+            self.close_called = False
+
+        def shutdown(self):
+            self.shutdown_called = True
+
+        def server_close(self):
+            self.close_called = True
+
+    server = FakeMetricsServer()
+
+    def deliver(*_args):
+        started.set()
+        assert release.wait(2)
+        completed.set()
+
+    monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: server)
+    monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
+    monkeypatch.setattr(worker.telemetry, "instrument_client", lambda _client: None)
+    monkeypatch.setattr(worker, "claim_events", lambda **_kwargs: [("event", "attempt")])
+    monkeypatch.setattr(worker, "deliver_event", deliver)
+    worker.stopping.clear()
+    worker_thread = Thread(target=worker.run_worker)
+    worker_thread.start()
+
+    try:
+        assert started.wait(1)
+        worker.stopping.set()
+        release.set()
+        worker_thread.join(1)
+        assert not worker_thread.is_alive()
+        assert completed.is_set()
+        assert server.shutdown_called
+        assert server.close_called
+    finally:
+        release.set()
+        worker.stopping.clear()
+
+
+def test_worker_shutdown_timeout_logs_counts_and_closes_metrics(monkeypatch, caplog):
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    monkeypatch.setattr(worker, "WORKER_SHUTDOWN_GRACE_SECONDS", 0.01)
+    started = SignalEvent()
+    release = SignalEvent()
+    completed = SignalEvent()
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeMetricsServer:
+        def __init__(self):
+            self.shutdown_called = False
+            self.close_called = False
+
+        def shutdown(self):
+            self.shutdown_called = True
+
+        def server_close(self):
+            self.close_called = True
+
+    server = FakeMetricsServer()
+
+    def deliver(*_args):
+        started.set()
+        release.wait(2)
+        completed.set()
+
+    monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: server)
+    monkeypatch.setattr(worker, "build_delivery_client", FakeClient)
+    monkeypatch.setattr(worker.telemetry, "instrument_client", lambda _client: None)
+    monkeypatch.setattr(worker, "claim_events", lambda **_kwargs: [("event", "attempt")])
+    monkeypatch.setattr(worker, "deliver_event", deliver)
+    worker.stopping.clear()
+    worker_thread = Thread(target=worker.run_worker)
+    worker_thread.start()
+
+    try:
+        assert started.wait(1)
+        with caplog.at_level(logging.WARNING, logger="relaygrid.worker"):
+            worker.stopping.set()
+            worker_thread.join(1)
+        assert not worker_thread.is_alive()
+        assert server.shutdown_called
+        assert server.close_called
+        drain_record = next(
+            record for record in caplog.records if record.getMessage() == "worker_shutdown_drain_timeout"
+        )
+        assert drain_record.completed == 0
+        assert drain_record.pending == 1
+        assert not hasattr(drain_record, "delivery_url")
+        assert "secret" not in drain_record.getMessage()
+    finally:
+        release.set()
+        worker.stopping.clear()
+    assert completed.wait(1)
+
+
+def test_shutdown_drain_cancels_queued_delivery_futures(monkeypatch):
+    monkeypatch.setattr(worker, "WORKER_SHUTDOWN_GRACE_SECONDS", 0.01)
+    running_started = SignalEvent()
+    release_running = SignalEvent()
+    queued_started = SignalEvent()
+    worker.stopping.clear()
+
+    def running_task():
+        running_started.set()
+        release_running.wait(2)
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    running = pool.submit(running_task)
+    assert running_started.wait(1)
+    queued = pool.submit(queued_started.set)
+    worker.stopping.set()
+    try:
+        assert worker._drain_futures(pool, [running, queued]) is False
+        assert queued.cancelled()
+        assert not queued_started.is_set()
+    finally:
+        release_running.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        worker.stopping.clear()
 
 
 def test_claim_and_successful_delivery_are_recorded(database, monkeypatch):
@@ -117,8 +262,8 @@ def test_terminal_event_retention_uses_status_specific_age_and_preserves_live_wo
     make_event(database, status="failed", created_at=old)
     failed_recent_attempt = make_event(database, status="failed", created_at=old)
     pending = make_event(database, status="pending", created_at=old)
-    retry_scheduled = make_event(database, status="retry_scheduled", created_at=old)
-    processing = make_event(database, status="processing", created_at=old)
+    retry_scheduled = make_event(database, status="retry_scheduled", created_at=old, next_attempt_at=old)
+    processing = make_event(database, status="processing", created_at=old, processing_started_at=now)
 
     with database() as db:
         for event_id, completed_at in (
@@ -221,7 +366,6 @@ def test_exhausted_event_after_worker_crash_becomes_failed(database, monkeypatch
         database,
         status="processing",
         attempts=1,
-        next_attempt_at=datetime.now(timezone.utc) + timedelta(minutes=5),
         processing_started_at=datetime.now(timezone.utc) - timedelta(seconds=10),
     )
     claimed = worker.claim_events()
@@ -550,6 +694,84 @@ def test_retry_after_shorter_than_backoff_keeps_backoff_and_ignores_terminal(dat
         bad_event = db.get(Event, bad_event_id)
         assert bad_event.status == "failed"
         assert bad_event.next_attempt_at is None
+
+
+def test_claim_events_clears_next_attempt_at_when_reclaiming_retry_scheduled(database):
+    now = datetime.now(timezone.utc)
+    event_id = make_event(
+        database,
+        status="retry_scheduled",
+        attempts=1,
+        next_attempt_at=now - timedelta(seconds=5),
+    )
+
+    claimed = worker.claim_events(now=now)
+    assert len(claimed) == 1
+    assert claimed[0][0] == event_id
+
+    with database() as db:
+        event = db.get(Event, event_id)
+        assert event.status == "processing"
+        assert event.processing_started_at is not None
+        assert event.next_attempt_at is None
+
+
+def test_timestamp_invariants_reject_invalid_event_and_attempt_states(database):
+    now = datetime.now(timezone.utc)
+    invalid_events = [
+        {"status": "pending", "processing_started_at": now},
+        {"status": "pending", "next_attempt_at": now},
+        {"status": "pending", "delivered_at": now},
+        {"status": "processing"},
+        {"status": "processing", "processing_started_at": now, "next_attempt_at": now},
+        {"status": "processing", "processing_started_at": now, "delivered_at": now},
+        {"status": "retry_scheduled"},
+        {"status": "retry_scheduled", "next_attempt_at": now, "processing_started_at": now},
+        {"status": "retry_scheduled", "next_attempt_at": now, "delivered_at": now},
+        {"status": "delivered"},
+        {"status": "delivered", "delivered_at": now, "processing_started_at": now},
+        {"status": "delivered", "delivered_at": now, "next_attempt_at": now},
+        {"status": "failed", "processing_started_at": now},
+        {"status": "failed", "next_attempt_at": now},
+        {"status": "failed", "delivered_at": now},
+        {"status": "unknown"},
+    ]
+    for kwargs in invalid_events:
+        with pytest.raises(IntegrityError):
+            with database() as db:
+                db.add(Event(event_type="test.invalid", payload={}, **kwargs))
+                db.commit()
+
+    valid_event_id = make_event(database)
+    invalid_attempts = [
+        {"status": "processing", "started_at": now, "completed_at": now},
+        {"status": "processing", "started_at": now, "next_retry_at": now},
+        {"status": "retry_scheduled", "started_at": now, "next_retry_at": now},
+        {"status": "retry_scheduled", "started_at": now, "completed_at": now},
+        {
+            "status": "retry_scheduled",
+            "started_at": now,
+            "completed_at": now - timedelta(seconds=1),
+            "next_retry_at": now + timedelta(seconds=5),
+        },
+        {
+            "status": "retry_scheduled",
+            "started_at": now,
+            "completed_at": now + timedelta(seconds=5),
+            "next_retry_at": now + timedelta(seconds=1),
+        },
+        {"status": "delivered", "started_at": now},
+        {"status": "delivered", "started_at": now, "completed_at": now - timedelta(seconds=1)},
+        {"status": "delivered", "started_at": now, "completed_at": now, "next_retry_at": now},
+        {"status": "failed", "started_at": now},
+        {"status": "interrupted", "started_at": now},
+        {"status": "unknown", "started_at": now, "completed_at": now},
+    ]
+    for idx, kwargs in enumerate(invalid_attempts, start=1):
+        with pytest.raises(IntegrityError):
+            with database() as db:
+                db.add(DeliveryAttempt(event_id=valid_event_id, attempt_number=idx, **kwargs))
+                db.commit()
 
 
 def test_signature_matches_known_vector_and_rejects_changed_body():
