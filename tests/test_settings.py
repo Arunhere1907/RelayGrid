@@ -47,8 +47,38 @@ def test_defaults_with_database_url():
     assert settings.worker.event_retention_batch_size == 100
     assert settings.worker.event_retention_interval_seconds == 60.0
 
+    assert settings.worker.delivery_signing_secret is None
+    assert settings.worker.delivery_ca_bundle_path is None
+    assert settings.worker.delivery_client_cert_path is None
+    assert settings.worker.delivery_client_key_path is None
+    assert settings.worker.delivery_client_key_password is None
+
     assert settings.log_level == "INFO"
     assert settings.metrics_enabled is True
+
+
+def test_metrics_access_defaults_to_public():
+    assert load_settings(env=_base_env()).api.metrics_access == "public"
+
+
+def test_metrics_access_disabled_and_api_key_modes():
+    assert load_settings(env=_base_env(METRICS_ACCESS="disabled")).api.metrics_access == "disabled"
+    settings = load_settings(
+        env=_base_env(METRICS_ACCESS="api_key", RELAYGRID_API_KEY="metrics-secret")
+    )
+    assert settings.api.metrics_access == "api_key"
+
+
+def test_metrics_access_api_key_mode_requires_a_key():
+    with pytest.raises(SettingsError) as exc_info:
+        load_settings(env=_base_env(METRICS_ACCESS="api_key"))
+    assert "METRICS_ACCESS" in str(exc_info.value)
+
+
+def test_metrics_access_rejects_unknown_values():
+    with pytest.raises(SettingsError) as exc_info:
+        load_settings(env=_base_env(METRICS_ACCESS="internal"))
+    assert "METRICS_ACCESS" in str(exc_info.value)
 
 
 def test_env_example_preserves_valid_defaults():
@@ -86,6 +116,10 @@ def test_env_example_preserves_valid_defaults():
     assert settings.worker.event_retention_days == 30
     assert settings.worker.event_retention_batch_size == 100
     assert settings.worker.event_retention_interval_seconds == 60.0
+    assert settings.worker.delivery_ca_bundle_path is None
+    assert settings.worker.delivery_client_cert_path is None
+    assert settings.worker.delivery_client_key_path is None
+    assert settings.worker.delivery_client_key_password is None
     assert settings.metrics_enabled is True
 
 
@@ -329,3 +363,80 @@ def test_signing_secret_is_optional_and_hidden_from_repr():
     settings = load_settings({**base, "DELIVERY_SIGNING_SECRET": "hidden-value"})
     assert settings.worker.delivery_signing_secret == "hidden-value"
     assert "hidden-value" not in repr(settings)
+
+
+def test_tls_settings_valid_pairing_blank_values_and_redaction():
+    base = {"DATABASE_URL": "sqlite://"}
+    blank = load_settings(
+        {
+            **base,
+            "DELIVERY_CA_BUNDLE_PATH": "  ",
+            "DELIVERY_CLIENT_CERT_PATH": "",
+            "DELIVERY_CLIENT_KEY_PATH": "   ",
+            "DELIVERY_CLIENT_KEY_PASSWORD": "  ",
+        }
+    )
+    assert blank.worker.delivery_ca_bundle_path is None
+    assert blank.worker.delivery_client_cert_path is None
+    assert blank.worker.delivery_client_key_path is None
+    assert blank.worker.delivery_client_key_password is None
+
+    ca_only = load_settings({**base, "DELIVERY_CA_BUNDLE_PATH": " /etc/ssl/ca.pem "})
+    assert ca_only.worker.delivery_ca_bundle_path == "/etc/ssl/ca.pem"
+    assert ca_only.worker.delivery_client_cert_path is None
+    assert ca_only.worker.delivery_client_key_path is None
+
+    secret_pass = "super-secret-mtls-passphrase"
+    configured = load_settings(
+        {
+            **base,
+            "DELIVERY_CA_BUNDLE_PATH": "/etc/ssl/ca.pem",
+            "DELIVERY_CLIENT_CERT_PATH": " /etc/ssl/client.crt ",
+            "DELIVERY_CLIENT_KEY_PATH": " /etc/ssl/client.key ",
+            "DELIVERY_CLIENT_KEY_PASSWORD": secret_pass,
+        }
+    )
+    assert configured.worker.delivery_ca_bundle_path == "/etc/ssl/ca.pem"
+    assert configured.worker.delivery_client_cert_path == "/etc/ssl/client.crt"
+    assert configured.worker.delivery_client_key_path == "/etc/ssl/client.key"
+    assert configured.worker.delivery_client_key_password == secret_pass
+    assert secret_pass not in repr(configured)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_names"),
+    [
+        (
+            {"DELIVERY_CLIENT_CERT_PATH": "/etc/ssl/client.crt"},
+            ("DELIVERY_CLIENT_CERT_PATH", "DELIVERY_CLIENT_KEY_PATH"),
+        ),
+        (
+            {"DELIVERY_CLIENT_KEY_PATH": "/etc/ssl/client.key"},
+            ("DELIVERY_CLIENT_CERT_PATH", "DELIVERY_CLIENT_KEY_PATH"),
+        ),
+        (
+            {"DELIVERY_CLIENT_KEY_PASSWORD": "must-not-leak-password"},
+            (
+                "DELIVERY_CLIENT_KEY_PASSWORD",
+                "DELIVERY_CLIENT_CERT_PATH",
+                "DELIVERY_CLIENT_KEY_PATH",
+            ),
+        ),
+        (
+            {
+                "DELIVERY_CLIENT_CERT_PATH": "/etc/ssl/client.crt",
+                "DELIVERY_CLIENT_KEY_PASSWORD": "must-not-leak-password",
+            },
+            ("DELIVERY_CLIENT_CERT_PATH", "DELIVERY_CLIENT_KEY_PATH"),
+        ),
+    ],
+)
+def test_tls_settings_reject_unpaired_values_without_leaking_password(
+    overrides, expected_names
+):
+    with pytest.raises(SettingsError) as exc_info:
+        load_settings(env=_base_env(**overrides))
+    message = str(exc_info.value)
+    for name in expected_names:
+        assert name in message
+    assert "must-not-leak-password" not in message
